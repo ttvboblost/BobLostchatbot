@@ -20,6 +20,8 @@ test("personal Android activation is single-device, revocable, and disables brow
   await migrateDatabase();
   const priorMode = process.env.OWNER_APP_ONLY;
   const priorCode = process.env.OWNER_DEVICE_SETUP_CODE;
+  const priorReplace = process.env.OWNER_DEVICE_ALLOW_REPLACE;
+  delete process.env.OWNER_DEVICE_ALLOW_REPLACE;
   const code = randomBytes(32).toString("hex");
   const otherCode = randomBytes(32).toString("hex");
   process.env.OWNER_APP_ONLY = "true";
@@ -62,9 +64,22 @@ test("personal Android activation is single-device, revocable, and disables brow
     const second = await replacement.json() as { data: { token: string } };
     assert.equal((await getSession(second.data.token)).status, 200);
     assert.equal((await getSession(token)).status, 401);
+    const { activateOwnerDevice } = await import("../lib/owner-device.js");
+    const upgradeCode = randomBytes(32).toString("hex");
+    process.env.OWNER_DEVICE_SETUP_CODE = upgradeCode;
+    process.env.OWNER_DEVICE_ALLOW_REPLACE = "true";
+    assert.equal((await getSession(second.data.token)).status, 200, "Old device remains active before upgrade.");
+    const concurrent = await Promise.all([activateOwnerDevice(upgradeCode), activateOwnerDevice(upgradeCode)]);
+    const nextToken = concurrent.find(Boolean);
+    assert.equal(concurrent.filter(Boolean).length,1);
+    assert.ok(nextToken);
+    assert.equal((await getSession(second.data.token)).status,401);
+    assert.equal((await getSession(nextToken)).status,200);
+    assert.equal(await activateOwnerDevice(upgradeCode),null);
   } finally {
     await pool.query("DELETE FROM owner_device_access WHERE id = 1");
     if (priorMode === undefined) delete process.env.OWNER_APP_ONLY; else process.env.OWNER_APP_ONLY = priorMode;
+    if (priorReplace === undefined) delete process.env.OWNER_DEVICE_ALLOW_REPLACE; else process.env.OWNER_DEVICE_ALLOW_REPLACE = priorReplace;
     if (priorCode === undefined) delete process.env.OWNER_DEVICE_SETUP_CODE; else process.env.OWNER_DEVICE_SETUP_CODE = priorCode;
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.end();

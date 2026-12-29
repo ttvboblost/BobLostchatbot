@@ -16,10 +16,10 @@ export interface CommandVariables {
   timezone: string;
 }
 
-export function parseCommand(text: string): ParsedCommand | null {
-  const match = /^!([a-z0-9][a-z0-9_-]{0,31})(?:\s+([\s\S]*))?$/i.exec(
-    text.trim(),
-  );
+export function parseCommand(text: string, prefix = "!"): ParsedCommand | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(prefix) || !["!", "/", ".", "#"].includes(prefix)) return null;
+  const match = /^([a-z0-9][a-z0-9_-]{0,31})(?:\s+([\s\S]*))?$/i.exec(trimmed.slice(1));
   if (!match) return null;
 
   return {

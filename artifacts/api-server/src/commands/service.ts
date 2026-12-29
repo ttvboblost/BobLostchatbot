@@ -18,6 +18,7 @@ import {
   parseCommand,
   renderCommandResponse,
 } from "./processor.js";
+import { readPanelConfig, isConfiguredAdmin } from "../panel/config.js";
 import { logger } from "../lib/logger.js";
 import { applicableAutomation, dailyDue, matchAutoReply, readAutomationConfig, renderAutomation } from "../automations/config.js";
 
@@ -31,6 +32,7 @@ interface IncomingGroupMessage {
   messageId?: string;
   mentionedJids?: string[];
   hasUserContent?: boolean;
+  verifiedAdminIdentityHash?: string;
 }
 
 const DEFAULT_AFK_REASON = "Não informou um motivo.";
@@ -240,6 +242,14 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
       eventForReply(reply, false);
       return;
     }
+    const [panelRow] = await db.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
+    const panel=readPanelConfig(panelRow?.config);
+    const autoGated=reply.action.startsWith("command_") || reply.action.startsWith("afk_") || reply.action.startsWith("automation_faq_") || reply.action==="automation_rules";
+    const verifiedAdmin=Boolean(panel.adminPhone && reply.diagnosticContext?.adminIdentityHash===createHash("sha256").update(panel.adminPhone).digest("hex"));
+    if ((autoGated&&!panel.autoReply) || (panel.maintenance&&!verifiedAdmin) || (reply.action==="automation_welcome"&&!panel.welcome)) {
+      await finishReply(reply,"blocked",{errorName:"PanelDisabled",errorMessage:"Recurso desativado",context:reply.diagnosticContext??{}});
+      return;
+    }
     if (reply.action.startsWith("automation_")) {
       const [settings] = await db.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,reply.groupId)).limit(1);
       const config = readAutomationConfig(settings?.config);
@@ -318,6 +328,7 @@ async function enqueueGroupReply(
     socketConnectedBefore: socketBefore?.connected ?? null,
     socketGenerationBefore: socketBefore?.generation ?? null,
     incomingMessageId: message.messageId ?? null,
+    ...(message.verifiedAdminIdentityHash ? {adminIdentityHash:message.verifiedAdminIdentityHash}:{}),
     mentionCount: options.mentions?.length ?? 0,
     mentionDomains: [...new Set((options.mentions ?? []).map(jid => jid.split("@").at(-1) ?? "unknown"))],
   };
@@ -358,7 +369,9 @@ async function dispatchQueuedReplies(socket: ActiveSocket, ids: string[]): Promi
 }
 async function prepareIncomingCommand(context: ProcessingContext, message: IncomingGroupMessage): Promise<void> {
   const { tx } = context;
-  const parsed = message.text ? parseCommand(message.text) : null;
+  const [panelRow] = await tx.select({ config:botSettingsTable.panelConfig,timezone:botSettingsTable.timezone }).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
+  const panel = readPanelConfig(panelRow?.config);
+  const parsed = message.text ? parseCommand(message.text,panel.prefix) : null;
   if (parsed) {
     logger.info(
       {
@@ -404,6 +417,9 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
   }
 
   const senderAliases = [...new Set([message.senderJid, ...(message.senderAliases ?? [])].filter((jid): jid is string => Boolean(jid)))];
+  const verifiedAdmin=isConfiguredAdmin(panel,senderAliases);
+  if (!panel.autoReply || (panel.maintenance && !verifiedAdmin)) return;
+  if (verifiedAdmin) message.verifiedAdminIdentityHash=createHash("sha256").update(panel.adminPhone).digest("hex");
   const mentionedJids = [
     ...new Set(
       (message.mentionedJids ?? []).filter(
@@ -538,7 +554,7 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
     if (!hasAfkAction && message.text && message.messageId && message.senderJid) {
       const [row] = await tx.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,message.groupId)).limit(1);
       const config = readAutomationConfig(row?.config);
-      const match = config && matchAutoReply(config,message.text);
+      const match = config && !message.text.trimStart().startsWith(panel.prefix) && matchAutoReply(config,message.text);
       if (config && match && await claimMessageEvent(tx,message.groupId,message.messageId)) {
         const now = new Date();
         if (!row?.lastReplyAt || now.getTime()-row.lastReplyAt.getTime() >= config.cooldownSeconds*1000) {
@@ -596,9 +612,9 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
     for (const name of ["afk", "status"]) commandNames.add(name);
     const dynamicList = `Comandos disponíveis: ${[...commandNames]
       .sort((left, right) => left.localeCompare(right))
-      .map((name) => `!${name}`)
+      .map((name) => `${panel.prefix}${name}`)
       .join(", ")}`;
-    const customIntro = command?.isActive ? command.responseContent.trim() : "";
+    const customIntro = command?.isActive ? command.responseContent.trim().replace(/!([a-z0-9][a-z0-9_-]{0,31})/gi,(_,name:string)=>panel.prefix+name).replace(/USAM !/g,"USAM "+panel.prefix) : "";
     responseContent = customIntro
       ? (customIntro.includes("{comandos}") ? customIntro.replaceAll("{comandos}", dynamicList) : `${customIntro}\n\n${dynamicList}`)
       : dynamicList;
@@ -619,12 +635,7 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
     return;
   }
 
-  const [settings] = await tx
-    .select({ timezone: botSettingsTable.timezone })
-    .from(botSettingsTable)
-    .where(eq(botSettingsTable.id, "primary"))
-    .limit(1);
-  const timezone = settings?.timezone ?? "America/Sao_Paulo";
+  const timezone = panelRow?.timezone ?? "America/Sao_Paulo";
   const groupName = group?.groupName?.trim() || message.groupId;
   const response = renderCommandResponse(responseContent, {
     name: message.senderName?.trim() || "pessoa",
@@ -650,7 +661,9 @@ export async function processParticipantAutomation(socket: ActiveSocket,groupId:
     const [row]=await tx.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,groupId)).limit(1);
     const config=readAutomationConfig(row?.config);
     const kind=action==="add"?"welcome":"farewell";
-    if (!config?.enabled || !config[kind].enabled) return context.replies;
+    const [panelRow]=await tx.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
+    const panel=readPanelConfig(panelRow?.config);
+    if (!config?.enabled || !config[kind].enabled || panel.maintenance || (kind==="welcome" && !panel.welcome)) return context.replies;
     const now=new Date(), members:string[]=[];
     for (const jid of [...new Set(participants)].filter(jid=>/^[0-9]+(?:@s\.whatsapp\.net|@lid)$/.test(jid)).slice(0,20)) {
       if (await claimParticipantEvent(tx,groupId,action,jid,now)) members.push(jid);
@@ -671,6 +684,8 @@ export async function runScheduledAutomations(socket:ActiveSocket,now=new Date()
   if (dailyRunning) return;
   dailyRunning=true;
   try {
+    const [panelRow]=await db.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
+    if (readPanelConfig(panelRow?.config).maintenance) return;
     const groups=await db.select({groupId:groupAutomationsTable.groupId}).from(groupAutomationsTable)
       .innerJoin(authorizedGroupsTable,eq(authorizedGroupsTable.groupId,groupAutomationsTable.groupId)).where(eq(authorizedGroupsTable.isAuthorized,true));
     for (const item of groups) {

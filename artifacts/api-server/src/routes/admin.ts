@@ -1,8 +1,10 @@
 import { Router, type IRouter, type Response } from "express";
 import { and, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import QRCode from "qrcode";
+import { z } from "zod/v4";
 import {
   disconnectWhatsApp,
+  generatePhonePairingCode,
   ownsWhatsAppSessionProcess,
   restartWhatsApp,
   startWhatsAppBot,
@@ -11,6 +13,7 @@ import {
 import { whatsappState } from "../whatsapp/state.js";
 import {
   authorizedGroupsTable,
+  botSettingsTable,
   commandLogsTable,
   commandsTable,
   replyOutboxTable,
@@ -43,7 +46,7 @@ function requireWhatsAppOwner(
 
 router.get("/overview", async (_req, res): Promise<void> => {
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const [commands, activeCommands, groups, recentCommands] = await Promise.all([
+  const [commands, activeCommands, groups, recentCommands, settings] = await Promise.all([
     db.select({ count: sql<number>`count(*)::int` }).from(commandsTable).where(notInArray(commandsTable.name, ["afk", "status"])),
     db
       .select({ count: sql<number>`count(*)::int` })
@@ -56,7 +59,8 @@ router.get("/overview", async (_req, res): Promise<void> => {
     db
       .select({ count: sql<number>`count(*)::int` })
       .from(commandLogsTable)
-      .where(and(gte(commandLogsTable.createdAt, since), inArray(commandLogsTable.status, ["executed", "afk_activated", "afk_returned", "afk_mention_notified"]))),
+      .where(and(gte(commandLogsTable.createdAt, since), inArray(commandLogsTable.status, ["executed", "afk_activated", "afk_returned", "afk_mention_notified", "automation_sent"]))),
+    db.select({desiredConnection:botSettingsTable.desiredConnection}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1),
   ]);
 
   res.json({
@@ -64,6 +68,9 @@ router.get("/overview", async (_req, res): Promise<void> => {
     data: {
       status: whatsappState.status,
       connected: whatsappState.status === "connected",
+      connectedAt: whatsappState.connectedAt,
+      desiredConnection: settings[0]?.desiredConnection ?? true,
+      phone: whatsappState.status === "connected" ? (whatsappState.sock?.user?.id?.match(/^([0-9]+)(?::[0-9]+)?@s\.whatsapp\.net$/)?.[1] ?? null) : null,
       qrAvailable:
         whatsappState.status === "waiting_qr" &&
         Boolean(whatsappState.qr) &&
@@ -153,6 +160,20 @@ router.get("/whatsapp/qr", async (_req, res): Promise<void> => {
       expired: whatsappState.qrExpired,
     },
   });
+});
+
+router.post("/whatsapp/pair-code",async(req,res)=>{
+  const parsed=z.object({phone:z.string().regex(/^[1-9]\d{7,14}$/)}).strict().safeParse(req.body);
+  if(!parsed.success){res.status(400).json({success:false,error:{message:"Informe o telefone com DDI e DDD."}});return;}
+  if(!requireWhatsAppOwner(res))return;
+  if(whatsappState.status!=="waiting_qr"){res.status(409).json({success:false,error:{message:"O código só pode ser solicitado quando a sessão aguarda pareamento."}});return;}
+  try{
+    let code="";
+    await serializeConnectionAction(async()=>{code=await generatePhonePairingCode(parsed.data.phone);});
+    res.json({success:true,data:{code}});
+  }catch{
+    res.status(409).json({success:false,error:{message:"Não foi possível gerar o código. Aguarde 30 segundos, confira o número e tente novamente, ou use o QR."}});
+  }
 });
 
 router.post("/whatsapp/connect", async (_req, res): Promise<void> => {

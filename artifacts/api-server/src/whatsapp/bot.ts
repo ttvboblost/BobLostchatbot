@@ -8,6 +8,7 @@ import { eq } from "drizzle-orm";
 import { authorizedGroupsTable, botSettingsTable, db } from "@workspace/db";
 import { logger } from "../lib/logger.js";
 import { processIncomingCommand, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations } from "../commands/service.js";
+import { moderateInvite } from "../panel/moderation.js";
 import { observeGroup } from "../groups/service.js";
 import { publishEvent } from "../websocket/hub.js";
 import { whatsappInstanceLock } from "./instance-lock.js";
@@ -485,11 +486,18 @@ async function processMessages(
     const senderJid = normalizeParticipant(message.key.participant ?? message.key.participantAlt ?? (message.key.fromMe ? socket.user?.id : null));
     const senderJids = [message.key.participant, message.key.participantAlt, ...(message.key.fromMe ? [socket.user?.id, socket.user?.lid] : [])].map(normalizeParticipant).filter((jid): jid is string => Boolean(jid));
     try {
+      const aliases = await expandAliases(socket, groupId, senderJids);
+      const removed = await moderateInvite({
+        groupId,messageId,text,senderJids:aliases,ownJids:[socket.user?.id,socket.user?.lid].filter((v):v is string=>Boolean(v)),fromMe:message.key.fromMe,
+        loadMembers:async()=> (await socket.groupMetadata(groupId)).participants ?? [],
+        remove:()=>(socket as unknown as WASocket).sendMessage(groupId,{delete:message.key}),
+      });
+      if (removed) { whatsappState.processedIds.add(eventId); continue; }
       await processIncomingCommand({
         socket: resilientSocket,
         groupId,
         senderJid,
-        senderAliases: await expandAliases(socket, groupId, senderJids),
+        senderAliases: aliases,
         senderName: message.pushName ?? null,
         text: text?.trim() ? text : null,
         messageId,
@@ -848,6 +856,19 @@ export async function startWhatsAppBot(manual = true): Promise<void> {
   if (!(await ensureInstanceLock())) return;
   if (!shouldReconnect) return;
   await openWhatsAppConnection();
+}
+
+let lastPairingCodeAt=0;
+export async function generatePhonePairingCode(phone:string):Promise<string> {
+  if (!whatsappInstanceLock.isHeld() || whatsappState.status!=="waiting_qr" || !whatsappState.sock) throw new Error("Aguarde o QR inicial de uma sessão não vinculada.");
+  if (Date.now()-lastPairingCodeAt<30_000) throw new Error("Aguarde 30 segundos antes de solicitar outro código.");
+  const socket=whatsappState.sock as unknown as WASocket;
+  const generation=connectionGeneration;
+  lastPairingCodeAt=Date.now();
+  const code=await socket.requestPairingCode(phone);
+  if (generation!==connectionGeneration || whatsappState.sock!==socket as unknown as ActiveSocket) throw new Error("A sessão mudou. Solicite outro código.");
+  if (!/^[A-Z0-9]{8}$/i.test(code.replace(/-/g,""))) throw new Error("Código de pareamento inválido.");
+  return code;
 }
 
 export function ownsWhatsAppSessionProcess(): boolean {

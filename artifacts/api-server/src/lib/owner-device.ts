@@ -16,7 +16,9 @@ export function isOwnerActivationCodeValid(candidate: string): boolean {
     && timingSafeEqual(Buffer.from(hashOwnerSecret(candidate)), Buffer.from(hashOwnerSecret(expected)));
 }
 
-// Single database row. Rotation requires revocation and a fresh environment code.
+// Single database row. A fresh environment code may replace an active device only
+// when an operator explicitly enables replacement. The old token works until
+// the new code is consumed atomically, and the code cannot be reused.
 // The database never stores the actual activation code or device token.
 export async function activateOwnerDevice(code: string): Promise<string | null> {
   if (!isOwnerActivationCodeValid(code)) return null;
@@ -26,10 +28,10 @@ export async function activateOwnerDevice(code: string): Promise<string | null> 
      VALUES (1, $1, $2, now())
      ON CONFLICT (id) DO UPDATE SET activation_code_hash = EXCLUDED.activation_code_hash,
        token_hash = EXCLUDED.token_hash, activated_at = now()
-     WHERE owner_device_access.token_hash IS NULL
+     WHERE (owner_device_access.token_hash IS NULL OR $3::boolean)
        AND owner_device_access.activation_code_hash <> EXCLUDED.activation_code_hash
      RETURNING id`,
-    [hashOwnerSecret(code), hashOwnerSecret(token)],
+    [hashOwnerSecret(code), hashOwnerSecret(token), process.env.OWNER_DEVICE_ALLOW_REPLACE === "true"],
   );
   return result.rowCount === 1 ? token : null;
 }

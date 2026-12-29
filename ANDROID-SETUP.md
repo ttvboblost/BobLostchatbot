@@ -1,6 +1,6 @@
 # BobLost Chatbot — APK pessoal
 
-O APK Android usa o painel existente, sem cadastro, login Google, senha de usuário ou site administrativo público. A primeira abertura exige **uma ativação privada do aparelho**, para que possuir uma cópia do APK não seja suficiente para controlar o bot.
+O APK Android usa o index.html Obsidian & Emerald fornecido pelo proprietário, integrado às rotas reais, sem cadastro, login Google, senha de usuário ou site administrativo público. A primeira abertura exige **uma ativação privada do aparelho**, para que possuir uma cópia do APK não seja suficiente para controlar o bot.
 
 ## Backend privado
 
@@ -18,7 +18,9 @@ Na primeira abertura do APK informe somente a URL HTTPS do servidor e o código 
 
 ### Perda ou troca do celular
 
-Em um terminal confiável do servidor, chame `POST /api/owner/revoke` com o header `Authorization: Bearer $ADMIN_TOKEN` sobre HTTPS. Troque `OWNER_DEVICE_SETUP_CODE` por um código novo e reinicie a API. O aparelho antigo deixa de ter acesso. Nunca envie o token em chat nem copie para o código. Não precisa desvincular o WhatsApp para trocar o aparelho de controle.
+Para uma troca planejada, configure temporariamente `OWNER_DEVICE_ALLOW_REPLACE=true` e um novo `OWNER_DEVICE_SETUP_CODE`. O aparelho anterior permanece autorizado até o consumo do código novo, que substitui o token de forma atômica e não pode ser reutilizado. Não afeta o WhatsApp. Após a reativação, desative a opção de troca. Nunca publique a chave de assinatura.
+
+Alternativamente, em um terminal confiável do servidor, chame `POST /api/owner/revoke` com o header `Authorization: Bearer $ADMIN_TOKEN` sobre HTTPS. Troque `OWNER_DEVICE_SETUP_CODE` por um código novo e reinicie a API. O aparelho antigo deixa de ter acesso. Nunca envie o token em chat nem copie para o código. Não precisa desvincular o WhatsApp para trocar o aparelho de controle.
 
 ## Compilar
 

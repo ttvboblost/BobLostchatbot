@@ -191,7 +191,7 @@ CREATE TABLE IF NOT EXISTS group_automations (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE group_automations ENABLE ROW LEVEL SECURITY;
-` }];
+` }, { version: 6, sql: `ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS panel_config jsonb;` }];
 export async function migrateDatabase(): Promise<void> {
   const client = await pool.connect();
   try {
