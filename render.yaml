@@ -1,41 +1,34 @@
-# BobLost Chatbot — Render Blueprint
-# The WhatsApp connection needs an always-on service and persistent PostgreSQL.
-# Keep this service on a paid always-on instance; do not use a sleeping free instance.
-
+# Personal APK API — Free Render web service. No paid resources are provisioned.
+# Free instances can sleep after inactivity; APK wake is a normal health request.
+# The separate Supabase database stores commands, owner access, and WhatsApp sessions.
 services:
   - type: web
     name: boblost-chatbot-api
     runtime: node
     region: ohio
-    plan: starter
-    buildCommand: corepack enable && corepack prepare pnpm@10.32.1 --activate && pnpm install --frozen-lockfile && pnpm --filter @workspace/api-server run build
-    startCommand: pnpm --filter @workspace/api-server run start
+    plan: free
+    buildCommand: npm ci --include=dev --no-audit --no-fund && npm run build
+    startCommand: node --enable-source-maps artifacts/api-server/dist/index.mjs
     healthCheckPath: /api/healthz
-    autoDeploy: true
+    autoDeployTrigger: "off"
     envVars:
       - key: NODE_VERSION
         value: "22"
       - key: NODE_ENV
         value: production
       - key: DATABASE_URL
-        fromDatabase:
-          name: boblost-chatbot-db
-          property: connectionString
+        sync: false
       - key: ADMIN_TOKEN
         generateValue: true
       - key: SESSION_SECRET
         generateValue: true
+      - key: BOBLOST_EXPECT_SUPABASE_REF
+        sync: false
+      - key: BOBLOST_DB_SCHEMA
+        value: boblost_chatbot
       - key: OWNER_APP_ONLY
         value: "true"
       - key: OWNER_DEVICE_SETUP_CODE
         sync: false
       - key: ADMIN_CORS_ORIGINS
         value: "https://localhost"
-
-databases:
-  - name: boblost-chatbot-db
-    databaseName: boblost_chatbot
-    user: boblost_app
-    region: ohio
-    plan: basic-256mb
-    postgresMajorVersion: "16"

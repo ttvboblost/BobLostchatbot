@@ -19,3 +19,10 @@ for (const dir of readdirSync(res).filter(name => /^mipmap-(?:ldpi|mdpi|hdpi|xhd
   for (const name of ['ic_launcher.png', 'ic_launcher_round.png']) copyFileSync(icon, resolve(res, dir, name));
 }
 rmSync(resolve(res, 'mipmap-anydpi-v26'), { recursive: true, force: true });
+
+// Keep the package and signing identity stable for in-place updates.
+const gradlePath = resolve(here, 'android/app/build.gradle');
+const gradle = readFileSync(gradlePath, 'utf8')
+  .replace(/versionCode\s+\d+/, 'versionCode 2')
+  .replace(/versionName\s+"[^"]*"/, 'versionName "1.1"');
+writeFileSync(gradlePath, gradle);

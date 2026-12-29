@@ -41,3 +41,8 @@ Assine o APK release com a mesma chave privada usada nas versões anteriores. Nu
 ## Validação real
 
 O painel deve ser aberto em um aparelho Android, ativado e usado contra a API publicada. Testar QR, reconexão, persistência após reinício, comandos em um grupo autorizado, !afk e menções. Os testes automatizados não substituem esse pareamento real.
+
+## Hospedagem sem mensalidade
+A configuração Render usa o plano Free (sem banco pago). O banco PostgreSQL externo deve usar o **Session pooler** na porta 5432 com TLS e URL completa em `DATABASE_URL`; para outro aplicativo no mesmo projeto, `BOBLOST_DB_SCHEMA=boblost_chatbot` isola as tabelas do bot em um schema separado. Nunca armazene a URL com senha no Git.
+
+O Render pode suspender o processo após 15 minutos sem tráfego. Na abertura do APK, a tela aguarda a saúde da API por até dois minutos, sem enviar credenciais até o servidor estar pronto. A sessão do WhatsApp permanece no banco e é restaurada no startup quando o vínculo ainda é válido. Não é uma garantia de conexão 24/7 no plano Free.

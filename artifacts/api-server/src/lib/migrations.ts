@@ -1,4 +1,4 @@
-import { pool } from "@workspace/db";
+import { pool, databaseSchema } from "@workspace/db";
 
 // Baseline generated from the Drizzle schema and made additive for existing installs.
 // Apply in a single transaction; never drop data or reset the WhatsApp session.
@@ -134,9 +134,9 @@ CREATE TABLE IF NOT EXISTS "admin_sessions" (
 
 ALTER TABLE "admin_sessions" ENABLE ROW LEVEL SECURITY;
 
-DO $$ BEGIN ALTER TABLE "command_logs" ADD CONSTRAINT "command_logs_command_id_commands_id_fk" FOREIGN KEY ("command_id") REFERENCES "public"."commands"("id") ON DELETE set null ON UPDATE no action; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE "command_logs" ADD CONSTRAINT "command_logs_command_id_commands_id_fk" FOREIGN KEY ("command_id") REFERENCES "commands"("id") ON DELETE set null ON UPDATE no action; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
-DO $$ BEGIN ALTER TABLE "whatsapp_auth_keys" ADD CONSTRAINT "whatsapp_auth_keys_session_fk" FOREIGN KEY ("session_id") REFERENCES "public"."whatsapp_sessions"("id") ON DELETE cascade ON UPDATE no action; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE "whatsapp_auth_keys" ADD CONSTRAINT "whatsapp_auth_keys_session_fk" FOREIGN KEY ("session_id") REFERENCES "whatsapp_sessions"("id") ON DELETE cascade ON UPDATE no action; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 CREATE INDEX IF NOT EXISTS "afk_statuses_user_idx" ON "afk_statuses" USING btree ("user_jid");
 
@@ -189,6 +189,11 @@ export async function migrateDatabase(): Promise<void> {
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(791526431)");
+    if (databaseSchema !== "public") {
+      await client.query('CREATE SCHEMA IF NOT EXISTS "' + databaseSchema + '"');
+      const result = await client.query("SELECT current_schema() AS name");
+      if (result.rows[0]?.name !== databaseSchema) throw new Error("Private chatbot schema was not selected");
+    }
     await client.query("CREATE TABLE IF NOT EXISTS boblost_schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
     await client.query("ALTER TABLE boblost_schema_migrations ENABLE ROW LEVEL SECURITY");
     for (const migration of migrations) {

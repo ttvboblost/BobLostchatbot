@@ -11,7 +11,21 @@ GHCR apenas na main. O GitHub armazena a imagem, não executa o bot continuament
 Um servidor com Docker pode usar o código diretamente ou baixar a imagem
 `ghcr.io/ttvboblost/boblostchatbot:latest` após a publicação.
 
-## Opção A: hospedagem existente (recomendada)
+## Opção A: Render Free + Supabase (APK pessoal)
+- Render Free pode suspender o processo após inatividade; não garante WhatsApp 24h.
+  O APK solicita /api/healthz e aguarda a inicialização ao abrir.
+- Use o Session pooler (porta 5432) do Supabase escolhido como DATABASE_URL.
+  BOBLOST_EXPECT_SUPABASE_REF deve conter o identificador desse projeto.
+  A validação TLS é obrigatória; DATABASE_SSL_CA permite fornecer o certificado
+  raiz do Supabase, se necessário.
+- BOBLOST_DB_SCHEMA=boblost_chatbot mantém os dados em um schema separado.
+- OWNER_APP_ONLY=true desativa o painel público; OWNER_DEVICE_SETUP_CODE permite
+  a ativação inicial de um dispositivo autorizado. Não inclua secrets no APK.
+- Use o render.yaml, sem contratar serviços pagos.
+- O servidor precisa do DATABASE_URL válido antes de iniciar. Não use a URL HTTP
+  nem a chave publicável do Supabase como conexão PostgreSQL.
+
+## Opção alternativa: hospedagem contínua
 - Preserve o banco atual e o SESSION_SECRET; faça backup privado antes de publicar.
 - Utilize Node 22+ e pnpm 10.32.1. Instale com `pnpm install --frozen-lockfile`.
 - Build: `pnpm --filter @workspace/api-server build && pnpm --filter @workspace/boblost-admin build`.

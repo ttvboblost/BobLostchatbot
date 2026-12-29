@@ -12,7 +12,7 @@ test("personal Android activation is single-device, revocable, and disables brow
     import("../app.js"), import("@workspace/db"), import("../lib/migrations.js"),
   ]);
   // This test uses CI's disposable integration database, never a configured production device.
-  const existingTable = await pool.query("SELECT to_regclass('public.owner_device_access') AS name");
+  const existingTable = await pool.query("SELECT to_regclass('owner_device_access') AS name");
   if (existingTable.rows[0]?.name) {
     const existing = await pool.query("SELECT 1 FROM owner_device_access");
     assert.equal(existing.rowCount, 0, "Owner-device integration tests require an empty disposable database.");
