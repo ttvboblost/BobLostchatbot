@@ -578,6 +578,6 @@ function formatTime(value?: string | null) {
 }
 
 function App() {
-  return <QueryClientProvider client={queryClient}><WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}><AppShell /></WouterRouter></QueryClientProvider>;
+  return <QueryClientProvider client={queryClient}><WouterRouter base={isOwnerApp || import.meta.env.BASE_URL.startsWith('.') ? '' : import.meta.env.BASE_URL.replace(/\/$/, '')}><AppShell /></WouterRouter></QueryClientProvider>;
 }
 export default App;
