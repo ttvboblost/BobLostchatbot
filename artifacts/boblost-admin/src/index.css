@@ -107,3 +107,16 @@ button { cursor:pointer; }
 .auto-toggle input{width:18px;height:18px;accent-color:#276951;flex-shrink:0}
 .auto-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .auto-rule{display:flex;flex-direction:column;gap:10px;padding:12px 0;border-top:1px solid #deded3}
+
+/* Keep the command editor usable above the Android soft keyboard. */
+.modal-backdrop{top:var(--dialog-top,0px);bottom:auto;height:var(--dialog-vh,100dvh);display:flex;align-items:center;justify-content:center;box-sizing:border-box}
+.modal{display:flex;flex-direction:column;max-height:100%;min-height:0;overflow:hidden}
+.modal-head{flex-shrink:0}
+.modal-content{min-height:0;overflow:auto;overscroll-behavior:contain;scroll-padding-bottom:20px}
+@media(max-width:680px){
+  .modal-backdrop{padding:12px;backdrop-filter:none}
+  .modal{animation:none;box-shadow:0 12px 36px #17232b33}
+  .modal-head{padding:14px 16px}
+  .modal-content{padding:15px 16px}
+  .modal .field input,.modal .field textarea,.modal .field select{font-size:16px}
+}

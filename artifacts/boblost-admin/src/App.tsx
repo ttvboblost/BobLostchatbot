@@ -349,7 +349,7 @@ function Commands({ notify }: { notify: (message: string, error?: boolean) => vo
         {commands.length === 0 && <EmptyState icon={<Command />} title={search ? 'No matching commands' : 'No commands yet'} text={search ? 'Try a different name or description.' : 'Create your first response command to start building the library.'} action={!search ? <button className="button button-primary button-small" onClick={() => setDraft(blankCommand())}><Plus />Add command</button> : undefined} />}
       </div>
     </section>}
-    {draft && <Modal title={draft.id ? 'Edit command' : 'Add command'} subtitle="A clear trigger and a useful reply make a good command." onClose={() => setDraft(null)}>
+    {draft && <Modal title={draft.id ? 'Edit command' : 'Add command'} subtitle="A clear trigger and a useful reply make a good command." dismissOnBackdrop={false} onClose={() => setDraft(null)}>
       <form onSubmit={submit}>
         <div className="field"><label htmlFor="command-name">Command name</label><input id="command-name" data-testid="input-command-name" required maxLength={32} pattern="!?[a-z0-9][a-z0-9_-]{0,31}" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="hours" /><span className="sub-cell">People will send !{draft.name || 'command'} · lowercase letters, numbers, _ or -</span></div>
         <div className="field"><label htmlFor="command-description">Description</label><input id="command-description" data-testid="input-command-description" required maxLength={500} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="When the community space is open" /></div>
@@ -568,8 +568,23 @@ function ActivityPage({ notify }: { notify: (message: string, error?: boolean) =
   );
 }
 
-function Modal({ title, subtitle, children, onClose }: { title: string; subtitle: string; children: ReactNode; onClose: () => void }) {
-  return <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}><section className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-head"><div><h2>{title}</h2><p>{subtitle}</p></div><button className="modal-close" onClick={onClose} aria-label="Close dialog"><X /></button></div><div className="modal-content">{children}</div></section></div>;
+function Modal({ title, subtitle, children, onClose, dismissOnBackdrop = true }: { title: string; subtitle: string; children: ReactNode; onClose: () => void; dismissOnBackdrop?: boolean }) {
+  const overlay = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = overlay.current;
+    const viewport = window.visualViewport;
+    if (!element || !viewport) return;
+    // Track the actual visible viewport without remounting or refocusing the form.
+    const sync = () => {
+      element.style.setProperty('--dialog-vh', viewport.height + 'px');
+      element.style.setProperty('--dialog-top', viewport.offsetTop + 'px');
+    };
+    sync();
+    viewport.addEventListener('resize', sync);
+    viewport.addEventListener('scroll', sync);
+    return () => { viewport.removeEventListener('resize', sync); viewport.removeEventListener('scroll', sync); };
+  }, []);
+  return <div ref={overlay} className="modal-backdrop" onMouseDown={(e) => { if (dismissOnBackdrop && e.target === e.currentTarget) onClose(); }}><section className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-head"><div><h2>{title}</h2><p>{subtitle}</p></div><button className="modal-close" onClick={onClose} aria-label="Close dialog"><X /></button></div><div className="modal-content">{children}</div></section></div>;
 }
 function ConfirmModal({ title, copy, confirmLabel = 'Confirm', danger = false, busy, onCancel, onConfirm }: { title: string; copy: string; confirmLabel?: string; danger?: boolean; busy: boolean; onCancel: () => void; onConfirm: () => void }) {
   return <Modal title={title} subtitle={danger ? 'This action needs care.' : 'Confirm this action to continue.'} onClose={onCancel}><p style={{ color: '#68736e', fontSize: 13, lineHeight: 1.7, margin: 0 }}>{copy}</p><div className="modal-actions"><button className="button button-secondary" onClick={onCancel}>Keep as is</button><button className={`button ${danger ? 'button-danger' : 'button-primary'}`} onClick={onConfirm} disabled={busy}>{busy ? 'Working…' : confirmLabel}</button></div></Modal>;

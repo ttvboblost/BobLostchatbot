@@ -27,6 +27,9 @@ const eventually = async (condition, description) => {
 };
 const server = "https://mock-chatbot.invalid";
 Object.assign(w, { Request, Response, Headers, structuredClone, fetch: undefined, matchMedia: () => ({matches: false,addEventListener(){},removeEventListener(){}}) });
+const viewport = new w.EventTarget();
+Object.assign(viewport,{height:760,offsetTop:0});
+Object.defineProperty(w,"visualViewport",{configurable:true,value:viewport});
 w.androidBridge = {};
 w.Capacitor = { PluginHeaders: [{name:"OwnerAccess", methods:[{name:"get",rtype:"promise"}]}],
   nativePromise: async () => ({serverUrl:server,token:"bl_device_"+"a".repeat(43)}) };
@@ -79,7 +82,14 @@ try {
   const initial=sessionChecks; await eventually(()=>sessionChecks>initial,"session refresh"); await wait(30);
   checkDraft();
   // Keyboard-size changes do not replace the editor.
-  w.dispatchEvent(new w.Event("resize")); await wait(30); checkDraft();
+  w.dispatchEvent(new w.Event("resize"));
+  viewport.height=410; viewport.offsetTop=16;viewport.dispatchEvent(new w.Event("resize"));
+  const overlay=d.querySelector(".modal-backdrop");
+  assert.equal(overlay.style.getPropertyValue("--dialog-vh"),"410px");
+  assert.equal(overlay.style.getPropertyValue("--dialog-top"),"16px");
+  // A tap outside the keyboard-adjusted editor must not discard the draft.
+  overlay.dispatchEvent(new w.MouseEvent("mousedown",{bubbles:true}));
+  await wait(30); checkDraft();
   // Simulate a long period in the background, then server wake.
   const now=w.Date.now.bind(w.Date);
   let offset=0; w.Date.now=()=>now()+offset;
