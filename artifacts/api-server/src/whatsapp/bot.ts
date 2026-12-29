@@ -7,7 +7,7 @@ import { normalizeMessageContent } from "@whiskeysockets/baileys/lib/Utils/messa
 import { eq } from "drizzle-orm";
 import { authorizedGroupsTable, botSettingsTable, db } from "@workspace/db";
 import { logger } from "../lib/logger.js";
-import { processIncomingCommand, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations } from "../commands/service.js";
+import { processIncomingCommand, cancelCommunityConversation, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations } from "../commands/service.js";
 import { measureWhatsAppPing } from "./ping.js";
 import { moderateInvite } from "../panel/moderation.js";
 import { observeGroup } from "../groups/service.js";
@@ -517,6 +517,7 @@ async function processMessages(
         messageId,
         mentionedJids: mentionedJids.map(normalizeParticipant).filter((jid): jid is string => Boolean(jid)),
         hasUserContent,
+        botMentioned:mentionedJids.map(normalizeParticipant).some(jid=>Boolean(jid&&[socket.user?.id,socket.user?.lid].map(normalizeParticipant).includes(jid))),
         receivedAt,
       });
       whatsappState.processedIds.add(eventId);
@@ -826,6 +827,10 @@ async function openWhatsAppConnection(): Promise<void> {
       }
       if (type !== "notify") return;
       const receivedAt=Date.now();
+      for(const message of messages){
+        const jid=message.key.remoteJid;
+        if(jid?.endsWith("@g.us")&&message.message&&isManualIncomingMessage(message.key)&&hasNormalUserContent(normalizeMessageContent(message.message),message.messageStubType))cancelCommunityConversation(jid);
+      }
       messageQueue = messageQueue.then(async () => {
         if (generation !== connectionGeneration || whatsappState.sock !== activeSocket) return;
         await processMessages(activeSocket, messages, receivedAt);

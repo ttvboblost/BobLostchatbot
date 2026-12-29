@@ -191,7 +191,22 @@ CREATE TABLE IF NOT EXISTS group_automations (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE group_automations ENABLE ROW LEVEL SECURITY;
-` }, { version: 6, sql: `ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS panel_config jsonb;` }];
+` }, { version: 6, sql: `ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS panel_config jsonb;` }, { version: 7, sql: `
+CREATE TABLE IF NOT EXISTS stream_registrations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  group_id text NOT NULL REFERENCES authorized_groups(group_id) ON DELETE CASCADE,
+  command_id uuid NOT NULL REFERENCES commands(id) ON DELETE CASCADE,
+  sender_key text NOT NULL,
+  aliases text[] NOT NULL,
+  links jsonb NOT NULL,
+  generated_text text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS stream_registrations_group_sender_uidx ON stream_registrations(group_id,sender_key);
+CREATE UNIQUE INDEX IF NOT EXISTS stream_registrations_command_uidx ON stream_registrations(command_id);
+CREATE INDEX IF NOT EXISTS stream_registrations_group_idx ON stream_registrations(group_id);
+ALTER TABLE stream_registrations ENABLE ROW LEVEL SECURITY;
+` }];
 export async function migrateDatabase(): Promise<void> {
   const client = await pool.connect();
   try {

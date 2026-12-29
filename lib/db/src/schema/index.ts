@@ -10,3 +10,4 @@ export * from "./admin-sessions.js";
 export * from "./owner-device-access.js";
 
 export * from "./automations.js";
+export * from "./stream-registrations.js";

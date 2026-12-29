@@ -11,6 +11,9 @@ import {
   processedMessageEventsTable,
   replyOutboxTable,
 } from "@workspace/db";
+import { greetingFor, extractStreamLinks, conversationReply } from "../automations/community.js";
+import { QuietConversation } from "../automations/quiet-conversation.js";
+import { registerStreams } from "../automations/stream-registration.js";
 import { buildPingResponse } from "../whatsapp/ping.js";
 import { whatsappState, type ActiveSocket } from "../whatsapp/state.js";
 import { publishEvent } from "../websocket/hub.js";
@@ -33,6 +36,7 @@ interface IncomingGroupMessage {
   messageId?: string;
   mentionedJids?: string[];
   hasUserContent?: boolean;
+  botMentioned?: boolean;
   receivedAt?: number;
   verifiedAdminIdentityHash?: string;
 }
@@ -42,7 +46,9 @@ const MESSAGE_ID_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MESSAGE_ID_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 let lastMessageIdPruneAt = 0;
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
-interface ProcessingContext { tx: Transaction; replies: string[]; }
+interface ProcessingContext { tx: Transaction; replies: string[]; conversation?: string; }
+const communityConversation=new QuietConversation();
+export function cancelCommunityConversation(groupId:string):void { communityConversation.cancel(groupId); }
 
 async function writeCommandLog(
   tx: Transaction,
@@ -246,7 +252,7 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
     }
     const [panelRow] = await db.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
     const panel=readPanelConfig(panelRow?.config);
-    const autoGated=reply.action.startsWith("command_") || reply.action.startsWith("afk_") || reply.action.startsWith("automation_faq_") || reply.action==="automation_rules";
+    const autoGated=reply.action.startsWith("command_") || reply.action.startsWith("afk_") || reply.action.startsWith("automation_faq_") || reply.action==="automation_rules" || reply.action.startsWith("community_");
     const verifiedAdmin=Boolean(panel.adminPhone && reply.diagnosticContext?.adminIdentityHash===createHash("sha256").update(panel.adminPhone).digest("hex"));
     if ((autoGated&&!panel.autoReply) || (panel.maintenance&&!verifiedAdmin) || (reply.action==="automation_welcome"&&!panel.welcome)) {
       await finishReply(reply,"blocked",{errorName:"PanelDisabled",errorMessage:"Recurso desativado",context:reply.diagnosticContext??{}});
@@ -260,6 +266,10 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
         await finishReply(reply,"blocked",{errorName:"AutomationExpiredOrDisabled",errorMessage:"Automação desativada ou aviso expirado",context:reply.diagnosticContext??{}});
         return;
       }
+    }
+    if(reply.action.startsWith("community_") && Date.now()-reply.createdAt.getTime()>(reply.action==="community_conversation"?45_000:120_000)){
+      await finishReply(reply,"blocked",{errorName:"ExpiredCommunityReply",errorMessage:"Resposta de comunidade expirada",context:reply.diagnosticContext??{}});
+      return;
     }
     if(reply.action==="command_ping" && Date.now()-reply.createdAt.getTime()>120_000){
       await finishReply(reply,"blocked",{errorName:"ExpiredPing",errorMessage:"Teste de latência expirado",context:reply.diagnosticContext??{}});
@@ -359,16 +369,47 @@ async function enqueueGroupReply(
   context.replies.push(id);
 }
 
+async function claimCommunityCooldown(tx:Transaction,groupId:string,key:string,durationMs:number):Promise<boolean>{
+  const now=new Date();
+  const [row]=await tx.insert(processedMessageEventsTable).values({groupId,messageId:"community_cooldown:"+key,processedAt:now}).onConflictDoUpdate({
+    target:[processedMessageEventsTable.groupId,processedMessageEventsTable.messageId],set:{processedAt:now},
+    setWhere:lt(processedMessageEventsTable.processedAt,new Date(now.getTime()-durationMs)),
+  }).returning({messageId:processedMessageEventsTable.messageId});
+  return Boolean(row);
+}
 export async function processIncomingCommand(message: IncomingGroupMessage): Promise<void> {
   message.receivedAt??=Date.now();
-  const ids = await db.transaction(async tx => {
+  cancelCommunityConversation(message.groupId);
+  const result = await db.transaction(async tx => {
     const context: ProcessingContext = { tx, replies: [] };
-    // Serialize inbox claims, AFK changes and outbox creation per group.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${message.groupId}, 0))`);
     await prepareIncomingCommand(context, message);
-    return context.replies;
+    return {ids:context.replies,conversation:context.conversation};
   });
-  await dispatchQueuedReplies(message.socket,ids);
+  await dispatchQueuedReplies(message.socket,result.ids);
+  if(result.conversation&&message.messageId){
+    const text=result.conversation;
+    communityConversation.schedule(message.groupId,async stillQuiet=>{
+      const ids=await db.transaction(async tx=>{
+        const context:ProcessingContext={tx,replies:[]};
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${message.groupId}, 0))`);
+        if(!stillQuiet())return context.replies;
+        const [group]=await tx.select({allowed:authorizedGroupsTable.isAuthorized}).from(authorizedGroupsTable).where(eq(authorizedGroupsTable.groupId,message.groupId)).limit(1);
+        const [row]=await tx.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
+        const config=readPanelConfig(row?.config);
+        if(!group?.allowed||!config.autoReply||config.maintenance||!stillQuiet()||!message.messageId)return context.replies;
+        // Persist the 15-minute interval across process restarts.
+        if(!await claimMessageEvent(tx,message.groupId,message.messageId)||!await claimCommunityCooldown(tx,message.groupId,"conversation",15*60_000)||!stillQuiet())return context.replies;
+        await enqueueGroupReply(context,message,text,{action:"community_conversation",commandName:"conversa",acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+        return context.replies;
+      });
+      if(stillQuiet())await dispatchQueuedReplies(message.socket,ids);
+      else for(const id of ids){
+        const [reply]=await db.select().from(replyOutboxTable).where(eq(replyOutboxTable.id,id)).limit(1);
+        if(reply)await finishReply(reply,"blocked",{errorName:"ConversationResumed",errorMessage:"Grupo voltou a conversar",context:reply.diagnosticContext??{}});
+      }
+    },error=>logger.warn(getSafeErrorDetails(error),"Falha na participação automática"));
+  }
 }
 async function dispatchQueuedReplies(socket: ActiveSocket, ids: string[]): Promise<void> {
   // Transaction already committed: interrupted sends remain in the durable outbox.
@@ -560,20 +601,51 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
   }
 
   if (!parsed) {
-    // AFK notifications take precedence; never send two automatic replies to the same message.
-    if (!hasAfkAction && message.text && message.messageId && message.senderJid) {
-      const [row] = await tx.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,message.groupId)).limit(1);
-      const config = readAutomationConfig(row?.config);
-      const match = config && !message.text.trimStart().startsWith(panel.prefix) && matchAutoReply(config,message.text);
-      if (config && match && await claimMessageEvent(tx,message.groupId,message.messageId)) {
-        const now = new Date();
-        if (!row?.lastReplyAt || now.getTime()-row.lastReplyAt.getTime() >= config.cooldownSeconds*1000) {
-          await tx.update(groupAutomationsTable).set({lastReplyAt:now}).where(eq(groupAutomationsTable.groupId,message.groupId));
-          const text = renderAutomation(match.text,{group:group?.groupName||"grupo",member:message.senderName||"participante"});
-          await enqueueGroupReply(context,message,text,{action:"automation_"+match.id,commandName:"auto_"+match.id,acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
-        }
-      }
+    if (!message.text||!message.messageId||!message.senderJid||message.text.trimStart().startsWith(panel.prefix))return;
+    const senderJid=message.senderJid;
+    const validSender=/^\d+@(?:s\.whatsapp\.net|lid)$/.test(senderJid);
+    if(!validSender)return;
+    const links=extractStreamLinks(message.text);
+    const greeting=greetingFor(message.text);
+    const mention=participantMention(senderJid);
+    const called=message.botMentioned===true||/^(?:(?:oi|ola|olá|ei|opa)\s+)?(?:bot|chatbot|bob\s*lost\s+chatbot)(?:\b|$)/i.test(message.text.trim());
+    const claim=()=>hasAfkAction?Promise.resolve(true):claimMessageEvent(tx,message.groupId,message.messageId!);
+    if(links.length){
+      if(!await claim())return;
+      const registration=await registerStreams(tx,{groupId:message.groupId,senderJid,aliases:senderAliases,name:message.senderName,links});
+      if(registration)await enqueueGroupReply(context,message,
+        "✅ "+mention+", "+(registration.created?"seu link foi salvo e seu comando foi criado!":"seus links foram atualizados!")+"\n\n🎮 Digite *"+panel.prefix+registration.name+"* para acessar seus links.",
+        {mentions:[senderJid],action:"community_stream",commandName:"stream_cadastro",acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+      return;
     }
+    if(hasAfkAction)return; // AFK notifications have priority over casual replies.
+    if(greeting){
+      if(!await claim())return;
+      const identity=createHash("sha256").update(senderAliases.slice().sort()[0]??senderJid).digest("hex");
+      if(await claimCommunityCooldown(tx,message.groupId,"greeting:"+identity+":"+greeting,120_000)){
+        await enqueueGroupReply(context,message,greeting+", "+mention+"! "+(greeting.includes("noite")?"Espero que tenha uma ótima noite.":greeting.includes("tarde")?"Espero que tenha uma ótima tarde.":"Espero que tenha um ótimo dia!"),
+          {mentions:[senderJid],action:"community_greeting",commandName:"saudacao",acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+      }
+      return;
+    }
+    const [row] = await tx.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,message.groupId)).limit(1);
+    const config = readAutomationConfig(row?.config);
+    const match = config && matchAutoReply(config,message.text);
+    if (config && match && await claim()) {
+      const now = new Date();
+      if (!row?.lastReplyAt || now.getTime()-row.lastReplyAt.getTime() >= config.cooldownSeconds*1000) {
+        await tx.update(groupAutomationsTable).set({lastReplyAt:now}).where(eq(groupAutomationsTable.groupId,message.groupId));
+        const text = renderAutomation(match.text,{group:group?.groupName||"grupo",member:message.senderName||"participante"});
+        await enqueueGroupReply(context,message,text,{action:"automation_"+match.id,commandName:"auto_"+match.id,acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+      }
+      return;
+    }else if(match)return;
+    const reply=conversationReply(message.text,called,panel.prefix);
+    if(reply&&called){
+      if(await claim()&&await claimCommunityCooldown(tx,message.groupId,"called:"+createHash("sha256").update(senderJid).digest("hex"),30_000)){
+        await enqueueGroupReply(context,message,mention+", "+reply,{mentions:[senderJid],action:"community_called",commandName:"conversa",acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+      }
+    }else if(reply&&!panel.maintenance)context.conversation=reply;
     return;
   }
   if (isAfkActivation) return;
