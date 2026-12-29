@@ -26,17 +26,26 @@ const eventually = async (condition, description) => {
   throw new Error("Timed out: "+description+"\n"+d.body.textContent.slice(0,700));
 };
 const server = "https://mock-chatbot.invalid";
-Object.assign(w, { Request, Response, Headers, fetch: undefined, matchMedia: () => ({matches: false,addEventListener(){},removeEventListener(){}}) });
+Object.assign(w, { Request, Response, Headers, structuredClone, fetch: undefined, matchMedia: () => ({matches: false,addEventListener(){},removeEventListener(){}}) });
 w.androidBridge = {};
 w.Capacitor = { PluginHeaders: [{name:"OwnerAccess", methods:[{name:"get",rtype:"promise"}]}],
   nativePromise: async () => ({serverUrl:server,token:"bl_device_"+"a".repeat(43)}) };
 let sessionChecks = 0, healthChecks = 0, sleeping = false;
-w.fetch = async (input) => {
+let savedAutomation = {
+  enabled:false,welcome:{enabled:false,text:"Bem-vindo"},farewell:{enabled:false,text:"Até mais"},
+  rules:{enabled:false,text:"Regras"},sendRulesOnWelcome:false,faq:[],daily:[],cooldownSeconds:30,timezone:"America/Bahia",
+};
+w.fetch = async (input,options) => {
   const u=new URL(typeof input==="string"?input:input.url,server);
   assert.equal(u.origin,server);
   let status=200, data=[];
   if (u.pathname==="/api/healthz") { healthChecks++; status=sleeping?503:200; data={status:"ok"}; }
   if (u.pathname==="/api/admin/session") data={authenticated:true,refreshCount:++sessionChecks};
+  if (u.pathname==="/api/admin/groups") data=[{groupId:"123456789@g.us",groupName:"Comunidade",isAuthorized:true}];
+  if (u.pathname.startsWith("/api/admin/automations/")) {
+    if (options?.method==="PUT") savedAutomation=JSON.parse(options.body);
+    data=savedAutomation;
+  }
   return new Response(JSON.stringify({success:status===200,data}), {status,headers:{"content-type":"application/json"}});
 };
 const interval = w.setInterval.bind(w);
@@ -92,5 +101,14 @@ try {
     assert.equal(input.value,"texto digitado");
     assert.equal(d.activeElement,input);
   }
-  console.log("PASS: command editor, session polling, viewport resize, background wake, groups and activity filters.");
+  (await find("link-nav-automações")).click();
+  const welcome=await eventually(()=>d.querySelector('textarea[aria-label="Boas-vindas"]'),"welcome editor");
+  type(welcome,"Bem-vindo, {membro}!");
+  const beforeAuto=sessionChecks;await eventually(()=>sessionChecks>beforeAuto,"automation session refresh");await wait(30);
+  assert.equal(d.querySelector('textarea[aria-label="Boas-vindas"]'),welcome);
+  assert.equal(welcome.value,"Bem-vindo, {membro}!");
+  assert.equal(d.activeElement,welcome);
+  const save=[...d.querySelectorAll("button")].find(button=>button.textContent==="Salvar automações");
+  save.click();await eventually(()=>savedAutomation.welcome.text==="Bem-vindo, {membro}!","automation save");
+  console.log("PASS: command editor, session polling, viewport resize, background wake, groups, activity filters, automation editor and save.");
 } finally { dom.window.close(); }

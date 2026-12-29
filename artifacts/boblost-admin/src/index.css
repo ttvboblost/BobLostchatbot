@@ -95,3 +95,15 @@ button { cursor:pointer; }
   gap: 10px;
   box-shadow: 0 4px 16px #0003;
 }
+
+.automations-page{max-width:900px}
+.auto-editor,.auto-panel{display:flex;flex-direction:column;gap:12px}
+.auto-panel{padding:18px;margin-bottom:12px}
+.auto-panel h2{font-size:16px;font-weight:700}
+.auto-panel label{font-size:13px;font-weight:600}
+.auto-panel input:not([type=checkbox]),.auto-panel textarea,.auto-panel select{background:#fff;color:#202d39;border:1px solid #c4c8c0;border-radius:9px;padding:11px 12px;width:100%;min-width:0;font-size:16px}
+.auto-panel textarea{resize:vertical;min-height:92px}
+.auto-toggle{display:flex;align-items:center;gap:10px;min-height:30px}
+.auto-toggle input{width:18px;height:18px;accent-color:#276951;flex-shrink:0}
+.auto-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.auto-rule{display:flex;flex-direction:column;gap:10px;padding:12px 0;border-top:1px solid #deded3}

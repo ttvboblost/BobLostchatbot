@@ -7,6 +7,7 @@ import {
   commandLogsTable,
   commandsTable,
   db,
+  groupAutomationsTable,
   processedMessageEventsTable,
   replyOutboxTable,
 } from "@workspace/db";
@@ -18,6 +19,7 @@ import {
   renderCommandResponse,
 } from "./processor.js";
 import { logger } from "../lib/logger.js";
+import { applicableAutomation, dailyDue, matchAutoReply, readAutomationConfig, renderAutomation } from "../automations/config.js";
 
 interface IncomingGroupMessage {
   socket: ActiveSocket;
@@ -184,6 +186,15 @@ async function claimMessageEvent(
   }
   return true;
 }
+async function claimParticipantEvent(tx: Transaction, groupId: string, action: string, jid: string, now: Date): Promise<boolean> {
+  const messageId = "automation_member:" + action + ":" + createHash("sha256").update(jid).digest("hex");
+  const [row] = await tx.insert(processedMessageEventsTable).values({groupId,messageId,processedAt:now}).onConflictDoUpdate({
+    target:[processedMessageEventsTable.groupId,processedMessageEventsTable.messageId],
+    set:{processedAt:now},
+    setWhere:lt(processedMessageEventsTable.processedAt,new Date(now.getTime()-120_000)),
+  }).returning({messageId:processedMessageEventsTable.messageId});
+  return Boolean(row);
+}
 
 const pendingSends = new Set<string>();
 type QueuedReply = typeof replyOutboxTable.$inferSelect;
@@ -228,6 +239,15 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
       await finishReply(reply, "blocked", { errorName: "BlockedGroup", errorMessage: "Grupo não autorizado", context: reply.diagnosticContext ?? {} });
       eventForReply(reply, false);
       return;
+    }
+    if (reply.action.startsWith("automation_")) {
+      const [settings] = await db.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,reply.groupId)).limit(1);
+      const config = readAutomationConfig(settings?.config);
+      const maxAge = reply.action.startsWith("automation_daily_") ? 120_000 : 600_000;
+      if (!config || !applicableAutomation(config,reply.action) || Date.now()-reply.createdAt.getTime()>maxAge) {
+        await finishReply(reply,"blocked",{errorName:"AutomationExpiredOrDisabled",errorMessage:"Automação desativada ou aviso expirado",context:reply.diagnosticContext??{}});
+        return;
+      }
     }
     try {
       const result = await socket.sendMessage(reply.groupId,
@@ -327,10 +347,13 @@ export async function processIncomingCommand(message: IncomingGroupMessage): Pro
     await prepareIncomingCommand(context, message);
     return context.replies;
   });
+  await dispatchQueuedReplies(message.socket,ids);
+}
+async function dispatchQueuedReplies(socket: ActiveSocket, ids: string[]): Promise<void> {
   // Transaction already committed: interrupted sends remain in the durable outbox.
   for (const id of ids) {
-    const [row] = await db.select().from(replyOutboxTable).where(eq(replyOutboxTable.id, id)).limit(1);
-    if (row) await attemptReply(message.socket, row);
+    const [row] = await db.select().from(replyOutboxTable).where(eq(replyOutboxTable.id,id)).limit(1);
+    if (row) await attemptReply(socket,row);
   }
 }
 async function prepareIncomingCommand(context: ProcessingContext, message: IncomingGroupMessage): Promise<void> {
@@ -510,7 +533,24 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
 
   }
 
-  if (!parsed || isAfkActivation) return;
+  if (!parsed) {
+    // AFK notifications take precedence; never send two automatic replies to the same message.
+    if (!hasAfkAction && message.text && message.messageId && message.senderJid) {
+      const [row] = await tx.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,message.groupId)).limit(1);
+      const config = readAutomationConfig(row?.config);
+      const match = config && matchAutoReply(config,message.text);
+      if (config && match && await claimMessageEvent(tx,message.groupId,message.messageId)) {
+        const now = new Date();
+        if (!row?.lastReplyAt || now.getTime()-row.lastReplyAt.getTime() >= config.cooldownSeconds*1000) {
+          await tx.update(groupAutomationsTable).set({lastReplyAt:now}).where(eq(groupAutomationsTable.groupId,message.groupId));
+          const text = renderAutomation(match.text,{group:group?.groupName||"grupo",member:message.senderName||"participante"});
+          await enqueueGroupReply(context,message,text,{action:"automation_"+match.id,commandName:"auto_"+match.id,acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+        }
+      }
+    }
+    return;
+  }
+  if (isAfkActivation) return;
 
   const [command] = await tx
     .select()
@@ -599,6 +639,65 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
   });
 }
 
+/** One grouped welcome/farewell; all replies use the existing authorized-group outbox. */
+export async function processParticipantAutomation(socket: ActiveSocket,groupId:string,action:"add"|"remove",participants:string[]):Promise<void> {
+  if (!groupId.endsWith("@g.us")) return;
+  const ids = await db.transaction(async tx => {
+    const context: ProcessingContext={tx,replies:[]};
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${groupId},0))`);
+    const [group]=await tx.select().from(authorizedGroupsTable).where(eq(authorizedGroupsTable.groupId,groupId)).limit(1);
+    if (!group?.isAuthorized) return context.replies;
+    const [row]=await tx.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,groupId)).limit(1);
+    const config=readAutomationConfig(row?.config);
+    const kind=action==="add"?"welcome":"farewell";
+    if (!config?.enabled || !config[kind].enabled) return context.replies;
+    const now=new Date(), members:string[]=[];
+    for (const jid of [...new Set(participants)].filter(jid=>/^[0-9]+(?:@s\.whatsapp\.net|@lid)$/.test(jid)).slice(0,20)) {
+      if (await claimParticipantEvent(tx,groupId,action,jid,now)) members.push(jid);
+    }
+    if (!members.length) return context.replies;
+    const member=members.map(participantMention).join(", ");
+    let text=renderAutomation(config[kind].text,{member,group:group.groupName||"grupo"});
+    if (kind==="welcome" && config.rules.enabled && config.sendRulesOnWelcome) text=(text+"\n\n"+renderAutomation(config.rules.text,{member,group:group.groupName||"grupo"})).slice(0,4000);
+    await enqueueGroupReply(context,{socket,groupId,senderJid:null,senderName:null,text:null,messageId:"auto-member:"+randomBytes(18).toString("hex")},text,
+      {mentions:members,action:"automation_"+kind,commandName:"auto_"+kind,acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+    return context.replies;
+  });
+  await dispatchQueuedReplies(socket,ids);
+}
+
+let dailyRunning=false;
+export async function runScheduledAutomations(socket:ActiveSocket,now=new Date()):Promise<void> {
+  if (dailyRunning) return;
+  dailyRunning=true;
+  try {
+    const groups=await db.select({groupId:groupAutomationsTable.groupId}).from(groupAutomationsTable)
+      .innerJoin(authorizedGroupsTable,eq(authorizedGroupsTable.groupId,groupAutomationsTable.groupId)).where(eq(authorizedGroupsTable.isAuthorized,true));
+    for (const item of groups) {
+      const groupId=item.groupId;
+      const ids=await db.transaction(async tx=>{
+        const context:ProcessingContext={tx,replies:[]};
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${groupId},0))`);
+        const [group]=await tx.select().from(authorizedGroupsTable).where(eq(authorizedGroupsTable.groupId,groupId)).limit(1);
+        if (!group?.isAuthorized || !groupId.endsWith("@g.us")) return context.replies;
+        const [row]=await tx.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,groupId)).limit(1);
+        const config=readAutomationConfig(row?.config);
+        if (!config?.enabled) return context.replies;
+        const due=dailyDue(config,now);
+        for (const rule of due.rules) {
+          const messageId="auto-daily:"+rule.id+":"+due.date;
+          if (!await claimMessageEvent(tx,groupId,messageId)) continue;
+          await enqueueGroupReply(context,{socket,groupId,senderJid:null,senderName:null,text:null,messageId},
+            renderAutomation(rule.text,{group:group.groupName||"grupo"}),
+            {action:"automation_daily_"+rule.id,commandName:"auto_daily",acceptedStatus:"automation_sent",failureStatus:"automation_send_failed"});
+        }
+        return context.replies;
+      });
+      await dispatchQueuedReplies(socket,ids);
+    }
+  } finally {dailyRunning=false;}
+}
+
 export async function upsertBotSettings(): Promise<void> {
   await db
     .insert(botSettingsTable)
@@ -606,14 +705,24 @@ export async function upsertBotSettings(): Promise<void> {
     .onConflictDoNothing();
   await db.transaction(async tx => {
     const [settings] = await tx.select().from(botSettingsTable).where(eq(botSettingsTable.id, "primary")).for("update");
-    if (settings?.seedVersion === 1) return;
-    await tx.insert(commandsTable).values([
+    const seedVersion = settings?.seedVersion ?? 0;
+    if (seedVersion < 1) await tx.insert(commandsTable).values([
     { name: "liveon", description: "Anuncia a live", responseContent: "🔴 *BOB LOST ESTÁ AO VIVO!*\n\n🎮 Live iniciada na Twitch!\n\n📺 Assista agora:\nhttps://twitch.tv/ttv_boblost\n\n🔥 Cola na live e fortalece a comunidade!\n💬 Interage lá no chat!\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n⚡ *BOB LOST LIVE SYSTEM*", isActive: true },
     { name: "menu", description: "Menu principal", responseContent: "🎮 *BOB LOST BOT*\n\n👋 Bem-vindo ao sistema da comunidade!\n\n📌 Digite !comandos para ver todos os comandos disponíveis\n\n{comandos}", isActive: true },
     { name: "comandos", description: "Lista de comandos ativos", responseContent: "📌 *LISTA COMPLETA DE COMANDOS*\n\n{comandos}\n\n📢 TODOS OS COMANDOS USAM !", isActive: true },
     ...["jogos", "vip", "sociais"].map(name => ({ name, description: "Configure a resposta antes de ativar.", responseContent: "", isActive: false })),
     ]).onConflictDoNothing();
-    await tx.update(botSettingsTable).set({seedVersion: 1}).where(eq(botSettingsTable.id, "primary"));
+    if (seedVersion < 2) {
+      // Explicit owner-approved social profile update, only once. Future edits remain intact.
+      const socialCommand = {
+        name: "sociais", description: "Redes sociais oficiais do Bob Lost", isActive: true,
+        responseContent: "Twitch:\nhttps://twitch.tv/ttv_boblost_\n\nYouTube:\nhttps://youtube.com/@ttv_boblost\n\nInstagram:\nhttps://instagram.com/ttv_boblost\n\nTikTok:\nhttps://www.tiktok.com/@ttv_boblost\n\nX:\nhttps://x.com/ttv_boblost",
+      };
+      await tx.insert(commandsTable).values(socialCommand).onConflictDoUpdate({
+        target: commandsTable.name, set: {...socialCommand,updatedAt:new Date()},
+      });
+      await tx.update(botSettingsTable).set({seedVersion:2}).where(eq(botSettingsTable.id,"primary"));
+    }
   });
 }
 

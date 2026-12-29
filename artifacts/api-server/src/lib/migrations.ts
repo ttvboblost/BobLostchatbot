@@ -183,6 +183,14 @@ CREATE TABLE IF NOT EXISTS owner_device_access (
   activated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE owner_device_access ENABLE ROW LEVEL SECURITY;
+` }, { version: 5, sql: `
+CREATE TABLE IF NOT EXISTS group_automations (
+  group_id text PRIMARY KEY REFERENCES authorized_groups(group_id) ON DELETE CASCADE,
+  config jsonb NOT NULL,
+  last_reply_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE group_automations ENABLE ROW LEVEL SECURITY;
 ` }];
 export async function migrateDatabase(): Promise<void> {
   const client = await pool.connect();

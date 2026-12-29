@@ -19,6 +19,7 @@ import {
   useRestartWhatsApp, useUnlinkWhatsApp, useUpdateCommand,
 } from '@workspace/api-client-react';
 import { isOwnerApp } from './owner-access';
+import { Automations } from './Automations';
 import NotFound from '@/pages/not-found';
 import { ErrorBoundary } from '@/components/error-boundary';
 
@@ -110,6 +111,7 @@ function AppShell() {
             <NavItem href="/whatsapp" icon={<Wifi />} label="WhatsApp" active={path === '/whatsapp'} />
             <NavItem href="/commands" icon={<Command />} label="Commands" active={path === '/commands'} />
             <NavItem href="/groups" icon={<Users />} label="Groups" active={path === '/groups'} />
+            <NavItem href="/automations" icon={<Activity />} label="Automações" active={path === "/automations"} />
             <NavItem href="/activity" icon={<Clock3 />} label="Activity" active={path === '/activity'} />
           </nav>
           <div className="side-bottom">
@@ -130,6 +132,7 @@ function AppShell() {
               <Route path="/whatsapp"><Dashboard notify={toast} connectionOnly /></Route>
               <Route path="/commands"><Commands notify={toast} /></Route>
               <Route path="/groups"><Groups notify={toast} /></Route>
+              <Route path="/automations"><Automations notify={toast} /></Route>
               <Route path="/activity"><ActivityPage notify={toast} /></Route>
               <Route component={NotFound} />
             </Switch>

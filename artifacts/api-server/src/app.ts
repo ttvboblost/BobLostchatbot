@@ -43,7 +43,7 @@ app.use(
     origin(origin, callback) {
       callback(null, !origin || (ownerAppOnly() ? origin === "https://localhost" : allowedOrigins.has(origin)));
     },
-    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: true,
     maxAge: 600,

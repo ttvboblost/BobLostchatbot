@@ -7,7 +7,7 @@ import { normalizeMessageContent } from "@whiskeysockets/baileys/lib/Utils/messa
 import { eq } from "drizzle-orm";
 import { authorizedGroupsTable, botSettingsTable, db } from "@workspace/db";
 import { logger } from "../lib/logger.js";
-import { processIncomingCommand, retryPendingReplies, recordReplyAcknowledgment } from "../commands/service.js";
+import { processIncomingCommand, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations } from "../commands/service.js";
 import { observeGroup } from "../groups/service.js";
 import { publishEvent } from "../websocket/hub.js";
 import { whatsappInstanceLock } from "./instance-lock.js";
@@ -351,6 +351,7 @@ const resilientSocket: ActiveSocket = {
 const replyRetryTimer = setInterval(() => {
   if (whatsappInstanceLock.isHeld() && getConnectedSocketSnapshot()) {
     void retryPendingReplies(resilientSocket).catch(() => logger.warn("Falha ao verificar fila de respostas"));
+    void runScheduledAutomations(resilientSocket).catch(() => logger.warn("Falha ao verificar automações programadas"));
   }
 }, 10_000);
 replyRetryTimer.unref();
@@ -779,6 +780,19 @@ async function openWhatsAppConnection(): Promise<void> {
           void recordReplyAcknowledgment(key.id, key.remoteJid ?? null, update.status).catch(() => logger.warn("Falha ao registrar ACK"));
         }
       }
+    });
+    socket.ev.on("group-participants.update", ({ id, participants, action }) => {
+      if (generation !== connectionGeneration || whatsappState.sock !== activeSocket || !id.endsWith("@g.us")) return;
+      if (action !== "add" && action !== "remove") return;
+      const own = new Set([activeSocket.user?.id,activeSocket.user?.lid].map(normalizeParticipant).filter(Boolean));
+      const members = participants.map(participant => normalizeParticipant(typeof participant === "string" ? participant : (participant as {id?:string}).id)).filter((jid): jid is string => Boolean(jid) && !own.has(jid));
+      if (!members.length) return;
+      messageQueue = messageQueue.then(async () => {
+        if (generation !== connectionGeneration || whatsappState.sock !== activeSocket) return;
+        groupIdentities.delete(id);
+        await rememberObservedGroup(activeSocket,id);
+        await processParticipantAutomation(resilientSocket,id,action,members);
+      }).catch(() => logger.warn("Falha ao processar evento de participante"));
     });
     socket.ev.on("messages.upsert", ({ messages, type }) => {
       if (
