@@ -26,7 +26,7 @@ test("real API persists controls; prefix, maintenance, welcome, moderation and p
   await migrateDatabase();await upsertBotSettings();
   const suffix=randomUUID().replaceAll("-","").slice(0,15),a=suffix+"a@g.us",b=suffix+"b@g.us";
   const owner="5511999999999@s.whatsapp.net",member="5511888888888@s.whatsapp.net";
-  const sent:string[]=[];const socket={sendMessage:async(_jid:string,content:{text:string})=>{sent.push(content.text);return{key:{id:"sent"}}},groupMetadata:async()=>({subject:"Test"}),logout:async()=>{},end:()=>{}};
+  const sent:string[]=[];const socket={pingConnection:async()=>82,sendMessage:async(_jid:string,content:{text:string})=>{sent.push(content.text);return{key:{id:"sent"}}},groupMetadata:async()=>({subject:"Test"}),logout:async()=>{},end:()=>{}};
   const groups=[a,b];const old=(await db.select().from(botSettingsTable).where(eq(botSettingsTable.id,"primary")))[0]?.panelConfig;
   await db.insert(authorizedGroupsTable).values([{groupId:a,isAuthorized:true,groupName:"A"},{groupId:b,isAuthorized:false,groupName:"B"}]);
   const server=createServer(app);await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
@@ -58,6 +58,13 @@ test("real API persists controls; prefix, maintenance, welcome, moderation and p
     const preview=await request("/panel/simulate","POST",{text:"!sociais",groupId:a});assert.equal(preview.status,200);assert.match((await preview.json() as any).data.result,/Twitch/);assert.equal(sent.length,4);
     assert.equal((await request("/panel/simulate","POST",{text:"!sociais",groupId:b})).status,403);
     assert.equal((await request("/whatsapp/pair-code","POST",{phone:"abc"})).status,400);
+    await incoming("ping","!ping");
+    assert.equal(sent.length,5);assert.match(sent.at(-1)??"",/82 ms/);assert.match(sent.at(-1)??"",/Saudável/);
+    await incoming("ping","!ping");await incoming("ping-blocked","!ping",member,b);assert.equal(sent.length,5);
+    await update({...defaultPanelConfig,prefix:"#"});await incoming("ping-custom-prefix","#ping");assert.equal(sent.length,6);
+    const commandList=await request("/commands");const commandData=(await commandList.json() as {data:{name:string;isNative:boolean}[]}).data;
+    const nativePing=commandData.filter(c=>c.name==="ping");
+    assert.equal(nativePing.length,1);assert.ok(nativePing[0]?.isNative);
     const overview=await request("/overview");assert.equal(overview.status,200);assert.equal(typeof (await overview.json() as any).data.desiredConnection,"boolean");
   }finally{
     await db.update(botSettingsTable).set({panelConfig:old??null}).where(eq(botSettingsTable.id,"primary"));

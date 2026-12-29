@@ -27,7 +27,7 @@ router.post("/panel/simulate",async(req,res)=>{
   let result="Nenhum comando reconhecido.";
   if(!config.autoReply) result="Respostas desativadas.";
   else if(config.maintenance) result="Modo manutenção: apenas o administrador configurado.";
-  else if(command?.name==="afk"||command?.name==="status") result="Comando nativo reconhecido (sem alterar AFK ou enviar mensagens).";
+  else if(command?.name==="afk"||command?.name==="status"||command?.name==="ping") result="Comando nativo reconhecido (sem alterar AFK ou enviar mensagens).";
   else if(command){const [saved]=await db.select().from(commandsTable).where(eq(commandsTable.name,command.name)).limit(1);result=saved?.isActive&&saved.responseContent?"Comando ativo: "+saved.responseContent:"Comando ausente ou desativado.";}
   res.json({success:true,data:{simulation:true,result}});
 });

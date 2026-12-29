@@ -6,7 +6,8 @@ import { recordAdminAudit } from "../lib/admin-audit.js";
 
 const router: IRouter = Router();
 const NATIVE_STATUS_ID = "00000000-0000-4000-8000-000000000002";
-const RESERVED_NAMES = ["afk", "status"];
+const NATIVE_PING_ID = "00000000-0000-4000-8000-000000000003";
+const RESERVED_NAMES = ["afk", "status", "ping"];
 const NATIVE_AFK_ID = "00000000-0000-4000-8000-000000000001";
 const NATIVE_AFK_DESCRIPTION =
   "Comando nativo: ativa o AFK neste grupo e avisa quando alguém mencionar você.";
@@ -69,6 +70,7 @@ router.get("/commands", async (_req, res): Promise<void> => {
       isNative: true,
     },
     { id: NATIVE_STATUS_ID, name: "status", description: "Estado real da conexão", responseContent: "Mostra o estado e o tempo conectado.", isActive: true, createdAt: now, updatedAt: now, isNative: true },
+    { id: NATIVE_PING_ID, name: "ping", description: "Latência real e saúde da conexão", responseContent: "Mede a resposta do WhatsApp e o tempo de preparo a cada execução.", isActive: true, createdAt: now, updatedAt: now, isNative: true },
   ].sort((left, right) => left.name.localeCompare(right.name));
   res.json({ success: true, data: commands });
 });
@@ -120,7 +122,7 @@ router.patch("/commands/:id", async (req, res): Promise<void> => {
     return;
   }
 
-  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
+  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID, NATIVE_PING_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
   const [current] = await db
     .select({ name: commandsTable.name, responseContent: commandsTable.responseContent })
     .from(commandsTable)
@@ -203,7 +205,7 @@ router.delete("/commands/:id", async (req, res): Promise<void> => {
     return;
   }
 
-  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
+  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID, NATIVE_PING_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
   const [current] = await db
     .select({ name: commandsTable.name, responseContent: commandsTable.responseContent })
     .from(commandsTable)
@@ -260,7 +262,7 @@ async function setCommandActive(
     return;
   }
 
-  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
+  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID, NATIVE_PING_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
   const [current] = await db
     .select({ name: commandsTable.name, responseContent: commandsTable.responseContent })
     .from(commandsTable)

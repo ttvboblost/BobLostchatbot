@@ -47,11 +47,11 @@ function requireWhatsAppOwner(
 router.get("/overview", async (_req, res): Promise<void> => {
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const [commands, activeCommands, groups, recentCommands, settings] = await Promise.all([
-    db.select({ count: sql<number>`count(*)::int` }).from(commandsTable).where(notInArray(commandsTable.name, ["afk", "status"])),
+    db.select({ count: sql<number>`count(*)::int` }).from(commandsTable).where(notInArray(commandsTable.name, ["afk", "status", "ping"])),
     db
       .select({ count: sql<number>`count(*)::int` })
       .from(commandsTable)
-      .where(and(eq(commandsTable.isActive, true), notInArray(commandsTable.name, ["afk", "status"]))),
+      .where(and(eq(commandsTable.isActive, true), notInArray(commandsTable.name, ["afk", "status", "ping"]))),
     db
       .select({ count: sql<number>`count(*)::int` })
       .from(authorizedGroupsTable)
@@ -82,8 +82,8 @@ router.get("/overview", async (_req, res): Promise<void> => {
         ? new Date(whatsappState.qrExpiresAt).toISOString()
         : null,
       lastError: whatsappState.lastError,
-      commandCount: (commands[0]?.count ?? 0) + 2,
-      activeCommandCount: (activeCommands[0]?.count ?? 0) + 2,
+      commandCount: (commands[0]?.count ?? 0) + 3,
+      activeCommandCount: (activeCommands[0]?.count ?? 0) + 3,
       authorizedGroupCount: groups[0]?.count ?? 0,
       recentCommandCount: recentCommands[0]?.count ?? 0,
     },

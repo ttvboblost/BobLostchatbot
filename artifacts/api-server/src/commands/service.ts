@@ -11,6 +11,7 @@ import {
   processedMessageEventsTable,
   replyOutboxTable,
 } from "@workspace/db";
+import { buildPingResponse } from "../whatsapp/ping.js";
 import { whatsappState, type ActiveSocket } from "../whatsapp/state.js";
 import { publishEvent } from "../websocket/hub.js";
 import {
@@ -32,6 +33,7 @@ interface IncomingGroupMessage {
   messageId?: string;
   mentionedJids?: string[];
   hasUserContent?: boolean;
+  receivedAt?: number;
   verifiedAdminIdentityHash?: string;
 }
 
@@ -259,9 +261,15 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
         return;
       }
     }
+    if(reply.action==="command_ping" && Date.now()-reply.createdAt.getTime()>120_000){
+      await finishReply(reply,"blocked",{errorName:"ExpiredPing",errorMessage:"Teste de latência expirado",context:reply.diagnosticContext??{}});
+      return;
+    }
     try {
+      const receivedAt=typeof reply.diagnosticContext?.pingReceivedAt==="number"?reply.diagnosticContext.pingReceivedAt:reply.createdAt.getTime();
+      const text=reply.action==="command_ping"?await buildPingResponse(socket,receivedAt):reply.text;
       const result = await socket.sendMessage(reply.groupId,
-        { text: reply.text, ...(reply.mentions.length ? { mentions: reply.mentions } : {}) },
+        { text, ...(reply.mentions.length ? { mentions: reply.mentions } : {}) },
         { messageId: reply.id });
       if (!result || typeof result !== "object" || !("key" in result) || !result.key || typeof result.key !== "object" || !("id" in result.key) || !result.key.id) {
         throw new Error("WhatsApp did not return a message key");
@@ -328,6 +336,7 @@ async function enqueueGroupReply(
     socketConnectedBefore: socketBefore?.connected ?? null,
     socketGenerationBefore: socketBefore?.generation ?? null,
     incomingMessageId: message.messageId ?? null,
+    ...(options.action==="command_ping"?{pingReceivedAt:message.receivedAt??Date.now()}:{}),
     ...(message.verifiedAdminIdentityHash ? {adminIdentityHash:message.verifiedAdminIdentityHash}:{}),
     mentionCount: options.mentions?.length ?? 0,
     mentionDomains: [...new Set((options.mentions ?? []).map(jid => jid.split("@").at(-1) ?? "unknown"))],
@@ -351,6 +360,7 @@ async function enqueueGroupReply(
 }
 
 export async function processIncomingCommand(message: IncomingGroupMessage): Promise<void> {
+  message.receivedAt??=Date.now();
   const ids = await db.transaction(async tx => {
     const context: ProcessingContext = { tx, replies: [] };
     // Serialize inbox claims, AFK changes and outbox creation per group.
@@ -576,7 +586,8 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
 
   const isNativeCommandList = Boolean(command && ["comandos", "menu"].includes(parsed.name));
   const isNativeStatus = parsed.name === "status";
-  if (command && !command.isActive && !isNativeStatus) {
+  const isNativePing = parsed.name === "ping";
+  if (command && !command.isActive && !isNativeStatus && !isNativePing) {
     await writeCommandLog(
         tx,      message.groupId,
       message.senderJid,
@@ -592,6 +603,7 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
   }
 
   let responseContent = command?.responseContent;
+  if (isNativePing) responseContent = "Diagnóstico de conexão";
   if (isNativeStatus) {
     responseContent = whatsappState.status === "connected"
       ? `🤖 *STATUS DO BOT*\n\n🔌 *Conexão:* ✅ Ativo\n⏱️ *Tempo conectado:* ${formatAfkDuration(Date.now() - (whatsappState.connectedAt ?? Date.now()))}`
@@ -609,7 +621,7 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
       )
       .orderBy(commandsTable.name);
     const commandNames = new Set(activeCommands.map(({ name }) => name));
-    for (const name of ["afk", "status"]) commandNames.add(name);
+    for (const name of ["afk", "status", "ping"]) commandNames.add(name);
     const dynamicList = `Comandos disponíveis: ${[...commandNames]
       .sort((left, right) => left.localeCompare(right))
       .map((name) => `${panel.prefix}${name}`)
@@ -645,7 +657,7 @@ async function prepareIncomingCommand(context: ProcessingContext, message: Incom
   });
 
   await enqueueGroupReply(context, message, response, {
-    action: `command_${parsed.name}`, commandName: parsed.name, commandId: command?.id,
+    action: `command_${parsed.name}`, commandName: parsed.name, commandId: isNativePing?null:command?.id,
     acceptedStatus: "executed", failureStatus: "send_failed",
   });
 }

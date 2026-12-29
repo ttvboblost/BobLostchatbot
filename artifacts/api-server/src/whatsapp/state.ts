@@ -15,6 +15,8 @@ export interface ActiveSocket {
   groupMetadata(jid: string): Promise<{ subject?: string; participants?: Array<{ id: string; lid?: string; jid?: string }> }>;
   logout(): Promise<void>;
   end(error?: Error): void;
+  /** Real protocol round-trip in milliseconds, when a socket is connected. */
+  pingConnection?(): Promise<number>;
   getSendDiagnostics?(): {
     connected: boolean;
     generation: number | null;

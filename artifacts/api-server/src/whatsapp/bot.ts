@@ -8,6 +8,7 @@ import { eq } from "drizzle-orm";
 import { authorizedGroupsTable, botSettingsTable, db } from "@workspace/db";
 import { logger } from "../lib/logger.js";
 import { processIncomingCommand, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations } from "../commands/service.js";
+import { measureWhatsAppPing } from "./ping.js";
 import { moderateInvite } from "../panel/moderation.js";
 import { observeGroup } from "../groups/service.js";
 import { publishEvent } from "../websocket/hub.js";
@@ -332,6 +333,18 @@ export function createResilientSocketAdapter(
 // Durable reply retries use the currently connected socket, not an indefinite
 // wait on a dead connection. The legacy resilient adapter remains testable.
 const resilientSocket: ActiveSocket = {
+  async pingConnection() {
+    const snapshot=getConnectedSocketSnapshot();
+    if(!snapshot)throw new Error("WhatsApp is disconnected");
+    const socket=snapshot.socket as unknown as WASocket;
+    const latency=await measureWhatsAppPing(timeoutMs=>socket.query({
+      tag:"iq",attrs:{to:"s.whatsapp.net",type:"get",xmlns:"w:p"},
+      content:[{tag:"ping",attrs:{}}],
+    },timeoutMs));
+    const current=getConnectedSocketSnapshot();
+    if(!current||current.generation!==snapshot.generation)throw new Error("WhatsApp connection changed during ping.");
+    return latency;
+  },
   async sendMessage(jid, content, options) {
     const snapshot = getConnectedSocketSnapshot();
     if (!snapshot) throw new Error("WhatsApp is disconnected");
@@ -439,6 +452,7 @@ async function processMessages(
     pushName?: string | null;
     messageStubType?: number | null;
   }>,
+  receivedAt: number,
 ): Promise<void> {
   for (const message of messages) {
     if (!message.message || !isManualIncomingMessage(message.key)) continue;
@@ -503,6 +517,7 @@ async function processMessages(
         messageId,
         mentionedJids: mentionedJids.map(normalizeParticipant).filter((jid): jid is string => Boolean(jid)),
         hasUserContent,
+        receivedAt,
       });
       whatsappState.processedIds.add(eventId);
     } catch (error) {
@@ -810,9 +825,10 @@ async function openWhatsAppConnection(): Promise<void> {
         return;
       }
       if (type !== "notify") return;
+      const receivedAt=Date.now();
       messageQueue = messageQueue.then(async () => {
         if (generation !== connectionGeneration || whatsappState.sock !== activeSocket) return;
-        await processMessages(activeSocket, messages);
+        await processMessages(activeSocket, messages, receivedAt);
       }).catch((error: unknown) => {
         logger.error(
           safeErrorDetails(error),
