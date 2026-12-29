@@ -352,6 +352,11 @@ export async function customFetch<T = unknown>(
   // Attach bearer token when an auth getter is configured and no
   // Authorization header has been explicitly provided.
   if (_authTokenGetter && !headers.has("authorization")) {
+    // Never forward the private credential to another origin or a non-API route.
+    const target = new URL(resolveUrl(input), _baseUrl ?? globalThis.location?.origin);
+    if (!_baseUrl || target.origin !== new URL(_baseUrl).origin || !target.pathname.startsWith("/api/")) {
+      throw new Error("Refused to forward the private device token outside its API.");
+    }
     const token = await _authTokenGetter();
     if (token) {
       headers.set("authorization", `Bearer ${token}`);
@@ -360,7 +365,7 @@ export async function customFetch<T = unknown>(
 
   const requestInfo = { method, url: resolveUrl(input) };
 
-  const response = await fetch(input, { ...init, method, headers });
+  const response = await fetch(input, { ...init, method, headers, ...(_authTokenGetter ? { credentials: "omit" as const, redirect: "error" as const, cache: "no-store" as const } : {}) });
 
   if (!response.ok) {
     const errorData = await parseErrorBody(response, method);

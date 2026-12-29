@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { RequestHandler } from "express";
 import { hasValidAdminSession } from "./admin-session.js";
+import { isOwnerDeviceTokenValid, ownerAppOnly } from "../lib/owner-device.js";
 
 const requestCounts = new Map<string, { count: number; resetsAt: number }>();
 const WINDOW_MS = 15 * 60 * 1000;
@@ -71,12 +72,16 @@ export const adminLoginRateLimit: RequestHandler = (req, res, next) => {
 };
 
 export const requireAdmin: RequestHandler = async (req, res, next) => {
+  if (ownerAppOnly() && process.env.NODE_ENV === "production" && !req.secure) {
+    res.status(403).json({ success: false, error: { code: "HTTPS_REQUIRED", message: "Use HTTPS." } });
+    return;
+  }
   const authorization = req.header("authorization") ?? "";
   const match = /^Bearer\s+(.+)$/i.exec(authorization);
 
   if (
-    !(match && isAdminTokenValid(match[1] ?? "")) &&
-    !(await hasValidAdminSession(req))
+    !(match && (isAdminTokenValid(match[1] ?? "") || await isOwnerDeviceTokenValid(match[1] ?? ""))) &&
+    (ownerAppOnly() || !(await hasValidAdminSession(req)))
   ) {
     res.status(401).json({
       success: false,

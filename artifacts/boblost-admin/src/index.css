@@ -64,3 +64,14 @@ button { cursor:pointer; }
 .filter-select {border:1px solid #dedbd0;background:#fbfaf5;border-radius:9px;padding:9px 11px;color:#606964;font-size:11px;outline:none}.activity-meta {font:10px 'DM Mono',monospace;color:#838982}.failure-note {font-size:11px;color:#ac4e40}.toast-note {position:fixed;right:22px;bottom:22px;background:#24343c;color:#fff;padding:13px 17px;border-radius:10px;box-shadow:0 8px 25px #18252b33;z-index:50;font-size:12px;animation:rise .2s both}
 @media(max-width:900px){.app-shell{grid-template-columns:210px minmax(0,1fr)}.main-area{padding:24px 24px 45px}.overview-grid{grid-template-columns:1fr}.connection-card:after{right:-100px}.dashboard-lower{grid-template-columns:1fr}}
 @media(max-width:680px){.app-shell{display:block}.sidebar{min-height:unset;padding:14px 14px 10px;display:block}.brand{padding:0 4px 13px}.side-label,.session-card,.side-bottom{display:none}.nav-list{display:flex;overflow-x:auto;gap:4px}.nav-link{padding:9px 11px;white-space:nowrap;font-size:11px}.nav-link svg{width:14px}.main-area{padding:23px 16px 40px}.topbar{margin-bottom:26px}.page-heading{align-items:flex-start;flex-direction:column}.page-title{font-size:33px}.overview-grid,.dashboard-lower{grid-template-columns:1fr}.connection-card{min-height:235px}.metrics{grid-template-columns:1fr 1fr}.metric{min-height:100px;padding:14px}.login-screen{grid-template-columns:1fr}.login-story{padding:25px 24px 12px;min-height:250px}.login-copy{margin:45px 0 35px}.login-headline{font-size:44px;letter-spacing:-2.6px}.login-copy p{font-size:12px}.login-footer{display:none}.login-form-side{padding:42px 24px;min-height:55vh}.top-actions .clock{display:none}.connection-card:after{opacity:.5;right:-150px}.modal-actions{flex-wrap:wrap}.toolbar{align-items:stretch}.searchbox{min-width:100%}}
+.owner-screen { min-height:100dvh; display:grid; place-items:center; padding:24px; background:#202b38; color:#f4f1e8; }
+.owner-card { max-width:420px; width:100%; border-radius:20px; padding:30px 24px; background:#f4f1e8; color:#202d39; box-shadow:0 24px 60px #0003; }
+.owner-card h1 { font-size:27px; font-weight:800; letter-spacing:-1px; margin:14px 0 8px; }
+.owner-card p { font-size:14px; line-height:1.6; color:#59646b; }
+.owner-label { font-size:13px; font-weight:700; letter-spacing:1px; margin-top:16px; text-transform:uppercase; }
+.owner-mark { display:grid; place-items:center; color:#f1bc62; background:#202b38; width:54px; height:54px; border-radius:14px; }
+.owner-form { display:flex; flex-direction:column; gap:10px; margin-top:24px; }
+.owner-form label { font-size:12px; font-weight:700; }
+.owner-form input { background:#fff; border:1px solid #bdbfb6; border-radius:10px; padding:13px; font-size:16px; color:#202d39; min-width:0; }
+.owner-form .button, .owner-card > .button { margin-top:14px; width:100%; justify-content:center; min-height:48px; }
+.owner-card .owner-error { color:#9c4037; margin-top:15px; }

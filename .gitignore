@@ -57,3 +57,11 @@ Thumbs.db
 *.dump
 .auth/
 auth_info_baileys/
+
+# Generated Android project, binaries and release signing keys
+/mobile/android/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12

@@ -175,6 +175,14 @@ ALTER TABLE reply_outbox ADD COLUMN IF NOT EXISTS accepted_status text NOT NULL 
 ALTER TABLE reply_outbox ADD COLUMN IF NOT EXISTS failure_status text NOT NULL DEFAULT 'send_failed';
 ALTER TABLE reply_outbox ADD COLUMN IF NOT EXISTS action text NOT NULL DEFAULT 'command';
 ALTER TABLE reply_outbox ADD COLUMN IF NOT EXISTS diagnostic_context jsonb;
+` }, { version: 4, sql: `
+CREATE TABLE IF NOT EXISTS owner_device_access (
+  id integer PRIMARY KEY CHECK (id = 1),
+  activation_code_hash text NOT NULL,
+  token_hash text,
+  activated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE owner_device_access ENABLE ROW LEVEL SECURITY;
 ` }];
 export async function migrateDatabase(): Promise<void> {
   const client = await pool.connect();

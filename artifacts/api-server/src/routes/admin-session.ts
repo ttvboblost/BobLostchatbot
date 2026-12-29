@@ -1,3 +1,4 @@
+import { ownerAppOnly } from "../lib/owner-device.js";
 import { googleAuthRouter } from "./google-auth.js";
 import { Router, type IRouter } from "express";
 import { z } from "zod/v4";
@@ -15,6 +16,14 @@ import {
 } from "../middlewares/admin-session.js";
 
 const router: IRouter = Router();
+router.use((req, res, next) => {
+  // No web or Google sign-in in personal APK mode. GET session remains a bearer-token check.
+  if (ownerAppOnly() && (req.method !== "GET" || req.path !== "/")) {
+    res.sendStatus(404);
+    return;
+  }
+  next();
+});
 router.use("/google", googleAuthRouter);
 const loginSchema = z.object({ token: z.string().min(1).max(512) }).strict();
 

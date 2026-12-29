@@ -8,7 +8,7 @@ services:
     runtime: node
     region: ohio
     plan: starter
-    buildCommand: corepack enable && corepack prepare pnpm@10.32.1 --activate && pnpm install --frozen-lockfile && pnpm --filter @workspace/api-server run build && pnpm --filter @workspace/boblost-admin run build
+    buildCommand: corepack enable && corepack prepare pnpm@10.32.1 --activate && pnpm install --frozen-lockfile && pnpm --filter @workspace/api-server run build
     startCommand: pnpm --filter @workspace/api-server run start
     healthCheckPath: /api/healthz
     autoDeploy: true
@@ -25,16 +25,12 @@ services:
         generateValue: true
       - key: SESSION_SECRET
         generateValue: true
-      - key: GOOGLE_CLIENT_ID
-        sync: false
-      - key: GOOGLE_CLIENT_SECRET
-        sync: false
-      - key: GOOGLE_REDIRECT_URI
-        sync: false
-      - key: GOOGLE_ALLOWED_EMAILS
+      - key: OWNER_APP_ONLY
+        value: "true"
+      - key: OWNER_DEVICE_SETUP_CODE
         sync: false
       - key: ADMIN_CORS_ORIGINS
-        value: "https://localhost,capacitor://localhost,http://localhost"
+        value: "https://localhost"
 
 databases:
   - name: boblost-chatbot-db

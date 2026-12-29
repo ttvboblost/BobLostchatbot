@@ -2,6 +2,7 @@ import type { Server, IncomingMessage } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { logger } from "../lib/logger.js";
 import { isAdminTokenValid } from "../middlewares/admin-auth.js";
+import { ownerAppOnly } from "../lib/owner-device.js";
 import { getAdminSessionExpiry } from "../middlewares/admin-session.js";
 
 type RealtimeEvent = { event: string; data: Record<string, unknown>; timestamp: string };
@@ -46,6 +47,7 @@ export function attachWebSocketServer(server: Server): void {
     client.on("error", cleanup);
 
     if (request.headers.origin || request.headers.cookie) {
+      if (ownerAppOnly()) { client.close(1008, "Unauthorized"); return; }
       // Browser clients authenticate solely with the HttpOnly session cookie.
       void getAdminSessionExpiry(request).then(expiry => expiry ? authenticate(true) : client.close(1008, "Unauthorized")).catch(() => client.close(1011));
     } else {

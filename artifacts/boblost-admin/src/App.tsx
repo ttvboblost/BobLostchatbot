@@ -7,7 +7,7 @@ import {
   RotateCw, Search, Shield, ShieldCheck, Trash2, Unplug, Users, Wifi, X,
 } from 'lucide-react';
 import {
-  getGetAdminOverviewQueryKey, getGetAdminPairingQrQueryKey, getGetAdminSessionQueryKey,
+  customFetch, getGetAdminOverviewQueryKey, getGetAdminPairingQrQueryKey, getGetAdminSessionQueryKey,
   getGetPairingQrQueryKey,
   getGetWhatsAppStatusQueryKey, getListCommandLogsQueryKey,
   getListCommandsQueryKey, getListGroupsQueryKey, useActivateCommand, useAuthorizeGroup,
@@ -18,6 +18,7 @@ import {
   useListCommands, useListGroups, useLoginAdminSession, useLogoutAdminSession,
   useRestartWhatsApp, useUnlinkWhatsApp, useUpdateCommand,
 } from '@workspace/api-client-react';
+import { isOwnerApp } from './owner-access';
 import NotFound from '@/pages/not-found';
 import { ErrorBoundary } from '@/components/error-boundary';
 
@@ -41,15 +42,15 @@ function InstallButton() {
   return <button className="button button-secondary" onClick={async () => { await install.prompt(); const result = await install.userChoice; deferredInstall = null; setInstall(null); if (result.outcome === 'accepted') setInstalled(true); }}>Baixar app</button>;
 }
 function AppShell() {
-  const session = useGetAdminSession();
+  const session = useGetAdminSession({ query: { queryKey: getGetAdminSessionQueryKey(), refetchInterval: isOwnerApp ? 15000 : false } });
   const [path] = useLocation();
   const [notice, setNotice] = useState<Notice | null>(null);
   const [logoutConfirm, setLogoutConfirm] = useState(false);
   const logout = useLogoutAdminSession();
-  const authenticated = Boolean(session.data?.data?.authenticated);
+  const authenticated = Boolean(session.data?.data?.authenticated && !(isOwnerApp && session.error?.status === 401));
   const authPending = session.isLoading;
   useEffect(() => {
-    if (!authenticated || import.meta.env.VITE_API_BASE_URL) return;
+    if (!authenticated || import.meta.env.VITE_API_BASE_URL || isOwnerApp) return;
     let socket: WebSocket | undefined, retry: number | undefined, closed = false;
     const connectRealtime = () => {
       if (closed) return;
@@ -75,7 +76,12 @@ function AppShell() {
     window.setTimeout(() => setNotice(null), 3200);
   };
 
+  if (authPending && isOwnerApp) return <div className="owner-screen"><section className="owner-card"><h1>BobLost Chatbot</h1><p>Conectando ao servidor…</p></section></div>;
   if (authPending) return <div className="login-screen"><div className="login-story"><Brand /></div><div className="login-form-side"><div className="login-form"><div className="skeleton" style={{ width: 180, height: 26 }} /><div className="skeleton" style={{ width: '100%', height: 44, marginTop: 25 }} /><div className="skeleton" style={{ width: '100%', height: 44, marginTop: 12 }} /></div></div></div>;
+  if (!authenticated && isOwnerApp) {
+    const revoked = session.error?.status === 401;
+    return <div className="owner-screen"><section className="owner-card"><h1>{revoked ? 'Acesso não autorizado' : 'Servidor indisponível'}</h1><p>{revoked ? 'A autorização do aparelho não é mais válida.' : 'Confira a conexão e se o servidor está online.'}</p><button className="button button-primary" onClick={() => { if (revoked) { queryClient.clear(); window.dispatchEvent(new Event('owner-relink')); } else void session.refetch(); }}>{revoked ? 'Ativar novamente' : 'Tentar novamente'}</button></section></div>;
+  }
   if (!authenticated) return <Login onSuccess={() => { queryClient.invalidateQueries({ queryKey: getGetAdminSessionQueryKey() }); toast('Session restored. Welcome back.'); }} />;
 
   const requestLogout = () => setLogoutConfirm(true);
@@ -105,14 +111,14 @@ function AppShell() {
           </nav>
           <div className="side-bottom">
             <div className="session-card">
-              <div className="session-indicator"><span className="dot" /> Admin session active</div>
-              <div className="session-caption">Protected by a browser-only HttpOnly session cookie.</div>
+              <div className="session-indicator"><span className="dot" /> {isOwnerApp ? 'Dispositivo autorizado' : 'Admin session active'}</div>
+              <div className="session-caption">{isOwnerApp ? 'Acesso privado neste aparelho.' : 'Protected by a browser-only HttpOnly session cookie.'}</div>
             </div>
-            <button className="logout" onClick={requestLogout} data-testid="button-logout"><LogOut size={15} /> Sign out <ChevronRight size={14} style={{ marginLeft: 'auto' }} /></button>
+            {!isOwnerApp && <button className="logout" onClick={requestLogout} data-testid="button-logout"><LogOut size={15} /> Sign out <ChevronRight size={14} style={{ marginLeft: 'auto' }} /></button>}
           </div>
         </aside>
         <main className="main-area">
-          <div className="topbar"><div className="crumb">BobLost <span style={{ color: '#b5b5a9', padding: '0 7px' }}>/</span> {title}</div><div className="top-actions"><InstallButton /><span className="clock">CONTROL DESK · ADMIN</span><span className="dot" /></div></div>
+          <div className="topbar"><div className="crumb">BobLost <span style={{ color: '#b5b5a9', padding: '0 7px' }}>/</span> {title}</div><div className="top-actions">{!isOwnerApp && <InstallButton />}<span className="clock">{isOwnerApp ? 'ACESSO PRIVADO' : 'CONTROL DESK · ADMIN'}</span><span className="dot" /></div></div>
           <ErrorBoundary resetKey={path}>
             <Switch>
               <Route path="/">{() => <Dashboard notify={toast} />}</Route>
@@ -212,9 +218,7 @@ function Dashboard({ notify, connectionOnly = false }: { notify: (message: strin
   const qc = useQueryClient();
   const overview = useGetAdminOverview({ query: { queryKey: getGetAdminOverviewQueryKey(), refetchInterval: 15000 } });
   const queue = useQuery({ queryKey: ['reply-queue'], enabled: !connectionOnly, refetchInterval: 15000, queryFn: async () => {
-    const res = await fetch('/api/admin/whatsapp/queue', { cache: 'no-store' });
-    if (!res.ok) throw new Error('Falha ao consultar fila');
-    const payload = await res.json() as { data: { pending: number; accepted: number; delivered: number; failed: number } };
+    const payload = await customFetch<{ data: { pending: number; accepted: number; delivered: number; failed: number } }>('/api/admin/whatsapp/queue', { cache: 'no-store' });
     return payload.data;
   } });
   const wa = useGetWhatsAppStatus({ query: { queryKey: getGetWhatsAppStatusQueryKey(), refetchInterval: 5000 } });

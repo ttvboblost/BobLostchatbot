@@ -7,6 +7,7 @@ import pinoHttp from "pino-http";
 import type { ErrorRequestHandler } from "express";
 import router from "./routes";
 import { logger } from "./lib/logger";
+import { ownerAppOnly } from "./lib/owner-device.js";
 
 const app: Express = express();
 const allowedOrigins = new Set(
@@ -40,7 +41,7 @@ app.use(
 app.use(
   cors({
     origin(origin, callback) {
-      callback(null, !origin || allowedOrigins.has(origin));
+      callback(null, !origin || (ownerAppOnly() ? origin === "https://localhost" : allowedOrigins.has(origin)));
     },
     methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
@@ -62,6 +63,7 @@ app.use("/api", (_req, res) => { res.status(404).json({ success: false, error: {
 // Same-origin dashboard; avoids cross-site session/QR issues.
 const webDist = process.env.WEB_DIST || fileURLToPath(new URL("../../boblost-admin/dist/public/", import.meta.url));
 if (existsSync(path.join(webDist, "index.html"))) {
+  app.use((_req, res, next) => { if (ownerAppOnly()) { res.sendStatus(404); return; } next(); });
   app.use(express.static(webDist, { index: false, setHeaders(res, file) {
     if (file.endsWith("sw.js") || file.endsWith(".html")) res.setHeader("Cache-Control", "no-store");
   } }));

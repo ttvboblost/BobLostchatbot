@@ -24,10 +24,8 @@ services:
       DATABASE_URL: postgresql://boblost:${POSTGRES_PASSWORD}@postgres:5432/boblost
       ADMIN_TOKEN: ${ADMIN_TOKEN:?Configure a private random admin token}
       SESSION_SECRET: ${SESSION_SECRET:?Preserve the existing secret when restoring a database}
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
-      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
-      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
-      GOOGLE_ALLOWED_EMAILS: ${GOOGLE_ALLOWED_EMAILS:-}
+      OWNER_APP_ONLY: "true"
+      OWNER_DEVICE_SETUP_CODE: ${OWNER_DEVICE_SETUP_CODE:?Generate a private one-time activation code}
       PORT: "8080"
       NODE_ENV: production
     ports:

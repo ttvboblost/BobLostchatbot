@@ -1,11 +1,15 @@
 import { Router, type IRouter } from "express";
 import QRCode from "qrcode";
 import { adminRateLimit, requireAdmin } from "../middlewares/admin-auth.js";
+import { ownerAppOnly } from "../lib/owner-device.js";
 import { whatsappState } from "../whatsapp/state.js";
 
 const router: IRouter = Router();
 
-router.get("/status", (_req, res) => {
+router.get("/status", async (req, res, next) => {
+  if (ownerAppOnly()) { await requireAdmin(req, res, next); return; }
+  next();
+}, (_req, res) => {
   res.json({
     success: true,
     data: {

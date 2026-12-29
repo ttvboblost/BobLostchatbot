@@ -7,3 +7,4 @@ export * from "./groups.js";
 export * from "./whatsapp-sessions.js";
 export * from "./reply-outbox.js";
 export * from "./admin-sessions.js";
+export * from "./owner-device-access.js";
