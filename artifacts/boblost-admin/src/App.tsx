@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState, useMemo, useCallback, useRef, type FormEvent, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider, useQueryClient, useQuery } from '@tanstack/react-query';
 import { Link, Route, Switch, useLocation, Router as WouterRouter } from 'wouter';
 import {
@@ -71,10 +71,13 @@ function AppShell() {
     connectRealtime();
     return () => { closed = true; if (retry !== undefined) window.clearTimeout(retry); socket?.close(); };
   }, [authenticated]);
-  const toast = (message: string, error = false) => {
+  const noticeTimer = useRef<number | undefined>(undefined);
+  const toast = useCallback((message: string, error = false) => {
     setNotice({ message, error });
-    window.setTimeout(() => setNotice(null), 3200);
-  };
+    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 3200);
+  }, []);
+  useEffect(() => () => { if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current); }, []);
 
   if (authPending && isOwnerApp) return <div className="owner-screen"><section className="owner-card"><h1>BobLost Chatbot</h1><p>Conectando ao servidor…</p></section></div>;
   if (authPending) return <div className="login-screen"><div className="login-story"><Brand /></div><div className="login-form-side"><div className="login-form"><div className="skeleton" style={{ width: 180, height: 26 }} /><div className="skeleton" style={{ width: '100%', height: 44, marginTop: 25 }} /><div className="skeleton" style={{ width: '100%', height: 44, marginTop: 12 }} /></div></div></div>;
@@ -121,11 +124,13 @@ function AppShell() {
           <div className="topbar"><div className="crumb">BobLost <span style={{ color: '#b5b5a9', padding: '0 7px' }}>/</span> {title}</div><div className="top-actions">{!isOwnerApp && <InstallButton />}<span className="clock">{isOwnerApp ? 'ACESSO PRIVADO' : 'CONTROL DESK · ADMIN'}</span><span className="dot" /></div></div>
           <ErrorBoundary resetKey={path}>
             <Switch>
-              <Route path="/">{() => <Dashboard notify={toast} />}</Route>
-              <Route path="/whatsapp">{() => <Dashboard notify={toast} connectionOnly />}</Route>
-              <Route path="/commands" component={() => <Commands notify={toast} />} />
-              <Route path="/groups" component={() => <Groups notify={toast} />} />
-              <Route path="/activity" component={() => <ActivityPage notify={toast} />} />
+              {/* Render stable element types; inline component callbacks remount on every
+                  session refresh and discard input focus and local form state. */}
+              <Route path="/"><Dashboard notify={toast} /></Route>
+              <Route path="/whatsapp"><Dashboard notify={toast} connectionOnly /></Route>
+              <Route path="/commands"><Commands notify={toast} /></Route>
+              <Route path="/groups"><Groups notify={toast} /></Route>
+              <Route path="/activity"><ActivityPage notify={toast} /></Route>
               <Route component={NotFound} />
             </Switch>
           </ErrorBoundary>

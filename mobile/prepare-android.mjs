@@ -23,6 +23,6 @@ rmSync(resolve(res, 'mipmap-anydpi-v26'), { recursive: true, force: true });
 // Keep the package and signing identity stable for in-place updates.
 const gradlePath = resolve(here, 'android/app/build.gradle');
 const gradle = readFileSync(gradlePath, 'utf8')
-  .replace(/versionCode\s+\d+/, 'versionCode 2')
-  .replace(/versionName\s+"[^"]*"/, 'versionName "1.1"');
+  .replace(/versionCode\s+\d+/, 'versionCode 3')
+  .replace(/versionName\s+"[^"]*"/, 'versionName "1.2"');
 writeFileSync(gradlePath, gradle);

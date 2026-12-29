@@ -75,3 +75,23 @@ button { cursor:pointer; }
 .owner-form input { background:#fff; border:1px solid #bdbfb6; border-radius:10px; padding:13px; font-size:16px; color:#202d39; min-width:0; }
 .owner-form .button, .owner-card > .button { margin-top:14px; width:100%; justify-content:center; min-height:48px; }
 .owner-card .owner-error { color:#9c4037; margin-top:15px; }
+
+/* Background connection feedback must not unmount or resize the editor. */
+.owner-wake-banner {
+  position: fixed;
+  z-index: 110;
+  inset-inline: 12px;
+  top: max(8px, env(safe-area-inset-top));
+  margin-inline: auto;
+  max-width: 540px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #202d3a;
+  color: #fff;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  box-shadow: 0 4px 16px #0003;
+}

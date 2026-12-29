@@ -77,7 +77,7 @@ export function OwnerGate({ children }: { children: ReactNode }) {
       const elapsed = sleepAt.current === null ? 0 : Date.now() - sleepAt.current;
       sleepAt.current = null;
       if (elapsed >= 10 * 60_000) {
-        setReady(false);
+        // Keep the mounted dashboard and draft text while waking the backend.
         void wakeAndAuthorize(stored);
       }
     };
@@ -111,7 +111,15 @@ export function OwnerGate({ children }: { children: ReactNode }) {
     finally { setBusy(false); }
   }
 
-  if (ready) return children;
+  if (ready) return <>
+    {(waking || error) && <div role="status" className="owner-wake-banner">
+      {waking ? 'Reconectando ao servidor…' : <>
+        <span>{error}</span>
+        {stored && <button type="button" className="button button-secondary button-small" onClick={() => void wakeAndAuthorize(stored)}>Tentar novamente</button>}
+      </>}
+    </div>}
+    {children}
+  </>;
   return <div className="owner-screen"><section className="owner-card">
     <div className="owner-mark"><ShieldCheck size={26} /></div>
     <div className="owner-label">BobLost Chatbot</div>

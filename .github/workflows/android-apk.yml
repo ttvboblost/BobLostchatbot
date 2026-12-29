@@ -51,6 +51,7 @@ jobs:
           PORT: 5000
           BASE_PATH: ./
           VITE_OWNER_APP: "true"
+          VITE_API_BASE_URL: "https://boblost-chatbot-api.onrender.com"
 
       - name: Setup Java
         uses: actions/setup-java@v4
