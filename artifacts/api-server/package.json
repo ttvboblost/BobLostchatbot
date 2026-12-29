@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^6.7.0",
+    "@whiskeysockets/baileys": "6.7.24",
     "@workspace/api-zod": "*",
     "@workspace/db": "*",
     "cookie-parser": "^1.4.7",

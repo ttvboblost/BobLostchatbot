@@ -47,3 +47,13 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Private credentials, session state and database backups
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.dump
+.auth/
+auth_info_baileys/

@@ -1,3 +1,4 @@
+import { googleAuthRouter } from "./google-auth.js";
 import { Router, type IRouter } from "express";
 import { z } from "zod/v4";
 import {
@@ -8,14 +9,16 @@ import {
 } from "../middlewares/admin-auth.js";
 import {
   clearAdminSessionCookie,
+  revokeAdminSession,
   getAdminSessionExpiry,
   setAdminSessionCookie,
 } from "../middlewares/admin-session.js";
 
 const router: IRouter = Router();
+router.use("/google", googleAuthRouter);
 const loginSchema = z.object({ token: z.string().min(1).max(512) }).strict();
 
-router.post("/login", adminLoginRateLimit, (req, res): void => {
+router.post("/login", adminLoginRateLimit, async (req, res): Promise<void> => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success || !isAdminTokenValid(parsed.data.token)) {
     res.status(401).json({
@@ -26,23 +29,24 @@ router.post("/login", adminLoginRateLimit, (req, res): void => {
   }
 
   res.setHeader("Cache-Control", "no-store");
-  const expiresAt = setAdminSessionCookie(res);
+  await revokeAdminSession(req);
+  const expiresAt = await setAdminSessionCookie(res);
   res.json({
     success: true,
     data: { authenticated: true, expiresAt },
   });
 });
 
-router.get("/", adminRateLimit, requireAdmin, (req, res): void => {
+router.get("/", adminRateLimit, requireAdmin, async (req, res): Promise<void> => {
   res.setHeader("Cache-Control", "no-store");
   res.json({
     success: true,
-    data: { authenticated: true, expiresAt: getAdminSessionExpiry(req) },
+    data: { authenticated: true, expiresAt: await getAdminSessionExpiry(req) },
   });
 });
 
-router.post("/logout", adminRateLimit, requireAdmin, (_req, res): void => {
-  clearAdminSessionCookie(res);
+router.post("/logout", adminRateLimit, requireAdmin, async (req, res): Promise<void> => {
+  await clearAdminSessionCookie(req, res);
   res.json({ success: true, data: { loggedOut: true } });
 });
 

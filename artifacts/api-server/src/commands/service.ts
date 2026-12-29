@@ -1,5 +1,5 @@
-import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
-import { randomBytes } from "node:crypto";
+import { and, eq, inArray, lt, lte, ne, or, sql } from "drizzle-orm";
+import { createHash, randomBytes } from "node:crypto";
 import {
   afkStatusesTable,
   authorizedGroupsTable,
@@ -8,8 +8,9 @@ import {
   commandsTable,
   db,
   processedMessageEventsTable,
+  replyOutboxTable,
 } from "@workspace/db";
-import type { ActiveSocket } from "../whatsapp/state.js";
+import { whatsappState, type ActiveSocket } from "../whatsapp/state.js";
 import { publishEvent } from "../websocket/hub.js";
 import {
   isMessageEligibleForReply,
@@ -23,6 +24,7 @@ interface IncomingGroupMessage {
   groupId: string;
   senderJid: string | null;
   senderName: string | null;
+  senderAliases?: string[];
   text: string | null;
   messageId?: string;
   mentionedJids?: string[];
@@ -33,8 +35,11 @@ const DEFAULT_AFK_REASON = "Não informou um motivo.";
 const MESSAGE_ID_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MESSAGE_ID_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 let lastMessageIdPruneAt = 0;
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+interface ProcessingContext { tx: Transaction; replies: string[]; }
 
 async function writeCommandLog(
+  tx: Transaction,
   groupId: string,
   senderJid: string | null,
   commandName: string,
@@ -42,7 +47,7 @@ async function writeCommandLog(
   commandId: string | null,
   failure?: SendFailureDiagnostic,
 ): Promise<void> {
-  await db.insert(commandLogsTable).values({
+  await tx.insert(commandLogsTable).values({
     groupId,
     senderJid,
     commandName,
@@ -63,11 +68,6 @@ interface SendFailureDiagnostic {
   errorCode?: string | number;
   statusCode?: number;
   context: Record<string, unknown>;
-}
-
-interface SendGroupReplyResult {
-  sent: boolean;
-  failure?: SendFailureDiagnostic;
 }
 
 function getSafeErrorDetails(error: unknown): {
@@ -152,10 +152,11 @@ export function formatAfkDuration(durationMs: number): string {
 }
 
 async function claimMessageEvent(
+  tx: Transaction,
   groupId: string,
   messageId: string,
 ): Promise<boolean> {
-  const [claimed] = await db
+  const [claimed] = await tx
     .insert(processedMessageEventsTable)
     .values({ groupId, messageId })
     .onConflictDoNothing()
@@ -184,88 +185,156 @@ async function claimMessageEvent(
   return true;
 }
 
-async function sendGroupReply(
+const pendingSends = new Set<string>();
+type QueuedReply = typeof replyOutboxTable.$inferSelect;
+
+async function finishReply(reply: QueuedReply, status: "accepted" | "delivered" | "blocked" | "pending" | "failed", failure?: SendFailureDiagnostic): Promise<void> {
+  const success = status === "accepted" || status === "delivered";
+  await db.transaction(async tx => {
+    const [changed] = await tx.update(replyOutboxTable).set({
+      status,
+      ...(failure ? { attempts: reply.attempts + 1, nextAttemptAt: new Date(Date.now() + Math.min(300_000, 10_000 * 2 ** (reply.attempts + 1))) } : {}),
+      ...(status !== "pending" ? { text: "", mentions: [] } : {}),
+    }).where(and(eq(replyOutboxTable.id, reply.id), inArray(replyOutboxTable.status, status === "delivered" ? ["pending", "accepted"] : ["pending"]))).returning();
+    if (!changed || !reply.commandLogId) return;
+    await tx.update(commandLogsTable).set({
+      status: success ? reply.acceptedStatus : reply.failureStatus,
+      ...(failure ? {
+        errorName: failure.errorName,
+        errorMessage: failure.errorMessage,
+        errorCode: failure.errorCode === undefined ? null : String(failure.errorCode),
+        errorStatusCode: failure.statusCode ?? null,
+        errorContext: failure.context,
+      } : {}),
+    }).where(eq(commandLogsTable.id, reply.commandLogId));
+  });
+}
+
+function eventForReply(reply: QueuedReply, sent: boolean): void {
+  const event = { afk_activated: "afk.activated", afk_returned: "afk.returned", afk_mention: "afk.mentioned" }[reply.action] ?? "command.executed";
+  publishEvent(event, { groupId: reply.groupId, action: reply.action, sent,
+    status: sent ? reply.acceptedStatus : reply.failureStatus });
+}
+
+async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<void> {
+  if (pendingSends.has(input.id)) return;
+  pendingSends.add(input.id);
+  try {
+    const [reply] = await db.select().from(replyOutboxTable).where(and(eq(replyOutboxTable.id, input.id), eq(replyOutboxTable.status, "pending"))).limit(1);
+    if (!reply) return;
+    const [group] = await db.select({ allowed: authorizedGroupsTable.isAuthorized })
+      .from(authorizedGroupsTable).where(eq(authorizedGroupsTable.groupId, reply.groupId)).limit(1);
+    if (!group?.allowed || !reply.groupId.endsWith("@g.us")) {
+      await finishReply(reply, "blocked", { errorName: "BlockedGroup", errorMessage: "Grupo não autorizado", context: reply.diagnosticContext ?? {} });
+      eventForReply(reply, false);
+      return;
+    }
+    try {
+      const result = await socket.sendMessage(reply.groupId,
+        { text: reply.text, ...(reply.mentions.length ? { mentions: reply.mentions } : {}) },
+        { messageId: reply.id });
+      if (!result || typeof result !== "object" || !("key" in result) || !result.key || typeof result.key !== "object" || !("id" in result.key) || !result.key.id) {
+        throw new Error("WhatsApp did not return a message key");
+      }
+    } catch (error) {
+      const details = getSafeErrorDetails(error);
+      const failure: SendFailureDiagnostic = {
+        ...details, errorMessage: sanitizeFailureMessage(details.errorMessage),
+        context: {
+          ...reply.diagnosticContext,
+          socketConnectedAfter: socket.getSendDiagnostics?.()?.connected ?? null,
+          socketGenerationAfter: socket.getSendDiagnostics?.()?.generation ?? null,
+        },
+      };
+      await finishReply(reply, reply.attempts + 1 >= 5 ? "failed" : "pending", failure);
+      logger.warn({ errorName: failure.errorName, errorCode: failure.errorCode, groupId: reply.groupId, action: reply.action }, "Falha de envio; fila atualizada");
+      eventForReply(reply, false);
+      return;
+    }
+    // Socket acceptance is not proof of delivery to a participant.
+    await finishReply(reply, "accepted");
+    eventForReply(reply, true);
+  } finally { pendingSends.delete(input.id); }
+}
+
+export async function recordReplyAcknowledgment(id: string, groupId: string | null, status: number): Promise<void> {
+  if (!groupId?.endsWith("@g.us") || status < 3) return;
+  const [reply] = await db.select().from(replyOutboxTable).where(and(eq(replyOutboxTable.id, id), eq(replyOutboxTable.groupId, groupId))).limit(1);
+  if (reply) await finishReply(reply, "delivered");
+}
+
+let retryRunning = false;
+export async function retryPendingReplies(socket: ActiveSocket): Promise<void> {
+  if (retryRunning) return;
+  retryRunning = true;
+  try {
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const expired = await db.select().from(replyOutboxTable).where(and(eq(replyOutboxTable.status, "pending"), lt(replyOutboxTable.createdAt, cutoff))).limit(100);
+    for (const row of expired) await finishReply(row, "failed", { errorName: "ExpiredReply", errorMessage: "Resposta expirou na fila", context: row.diagnosticContext ?? {} });
+    await db.delete(replyOutboxTable).where(and(ne(replyOutboxTable.status, "pending"), lt(replyOutboxTable.createdAt, cutoff)));
+    const rows = await db.select().from(replyOutboxTable).where(and(
+      eq(replyOutboxTable.status, "pending"), lte(replyOutboxTable.nextAttemptAt, new Date())
+    )).orderBy(replyOutboxTable.createdAt).limit(20);
+    for (const row of rows) {
+      try {
+        await attemptReply(socket, row);
+
+      } catch { /* bounded backoff is persisted by attemptReply */ }
+    }
+  } finally { retryRunning = false; }
+}
+
+async function enqueueGroupReply(
+  context: ProcessingContext,
   message: IncomingGroupMessage,
   text: string,
-  options: { mentions?: string[]; action: string },
-): Promise<SendGroupReplyResult> {
+  options: { mentions?: string[]; action: string; commandName: string; commandId?: string | null; acceptedStatus: string; failureStatus: string },
+): Promise<void> {
+  if (!message.groupId.endsWith("@g.us")) throw new Error("Invalid group reply destination");
   const socketBefore = message.socket.getSendDiagnostics?.() ?? null;
-  const mentionDomains = [
-    ...new Set(
-      (options.mentions ?? []).map((jid) => jid.split("@").at(-1) ?? "unknown"),
-    ),
-  ];
-  const context = {
-    action: options.action,
-    groupId: message.groupId,
-    destinationJid: message.groupId,
+  const diagnostic = {
+    action: options.action, groupId: message.groupId, destinationJid: message.groupId,
     destinationType: "group",
     socketConnectedBefore: socketBefore?.connected ?? null,
     socketGenerationBefore: socketBefore?.generation ?? null,
     incomingMessageId: message.messageId ?? null,
     mentionCount: options.mentions?.length ?? 0,
-    mentionDomains,
+    mentionDomains: [...new Set((options.mentions ?? []).map(jid => jid.split("@").at(-1) ?? "unknown"))],
   };
-
-  if (!message.groupId.endsWith("@g.us")) {
-    const failure: SendFailureDiagnostic = {
-      errorName: "InvalidGroupDestination",
-      errorMessage: "Refusing to send a group reply to a non-group JID.",
-      context,
-    };
-    logger.error(failure, "Resposta recusada: destino não é um grupo WhatsApp");
-    return { sent: false, failure };
-  }
-
-  try {
-    const messageId = `BAE5${randomBytes(6).toString("hex").toUpperCase()}`;
-    await message.socket.sendMessage(
-      message.groupId,
-      {
-        text,
-        ...(options.mentions?.length ? { mentions: options.mentions } : {}),
-      },
-      { messageId },
-    );
-    logger.info(
-      {
-        ...context,
-        messageId: message.messageId ?? null,
-      },
-      "Resposta enviada ao grupo de origem",
-    );
-    return { sent: true };
-  } catch (error) {
-    const details = getSafeErrorDetails(error);
-    const failure: SendFailureDiagnostic = {
-      ...details,
-      errorMessage: sanitizeFailureMessage(details.errorMessage),
-      context: {
-        ...context,
-        socketConnectedAfter:
-          message.socket.getSendDiagnostics?.()?.connected ?? null,
-        socketGenerationAfter:
-          message.socket.getSendDiagnostics?.()?.generation ?? null,
-      },
-    };
-    logger.error(
-      {
-        ...failure,
-      },
-      "Baileys sendMessage falhou no grupo de origem",
-    );
-    publishEvent("connection.error", {
-      message: "Não foi possível enviar uma resposta ao grupo de origem.",
-      action: options.action,
-      statusCode: details.statusCode ?? null,
-    });
-    return { sent: false, failure };
-  }
+  const id = "BAE5B10C" + createHash("sha256")
+    .update(JSON.stringify([message.groupId, message.messageId ?? randomBytes(16).toString("hex"), options.action]))
+    .digest("hex").slice(0, 24).toUpperCase();
+  const [row] = await context.tx.insert(replyOutboxTable).values({
+    id, groupId: message.groupId, text, mentions: options.mentions ?? [],
+    action: options.action, acceptedStatus: options.acceptedStatus, failureStatus: options.failureStatus,
+    diagnosticContext: diagnostic, nextAttemptAt: new Date(Date.now() + 60_000),
+  }).onConflictDoNothing().returning();
+  if (!row) return; // Same event/action already durably queued.
+  const [log] = await context.tx.insert(commandLogsTable).values({
+    groupId: message.groupId, senderJid: message.senderJid, commandName: options.commandName,
+    commandId: options.commandId ?? null, status: "queued",
+  }).returning({ id: commandLogsTable.id });
+  if (!log) throw new Error("Could not create reply log");
+  await context.tx.update(replyOutboxTable).set({ commandLogId: log.id }).where(eq(replyOutboxTable.id, id));
+  context.replies.push(id);
 }
 
-export async function processIncomingCommand(
-  message: IncomingGroupMessage,
-): Promise<void> {
+export async function processIncomingCommand(message: IncomingGroupMessage): Promise<void> {
+  const ids = await db.transaction(async tx => {
+    const context: ProcessingContext = { tx, replies: [] };
+    // Serialize inbox claims, AFK changes and outbox creation per group.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${message.groupId}, 0))`);
+    await prepareIncomingCommand(context, message);
+    return context.replies;
+  });
+  // Transaction already committed: interrupted sends remain in the durable outbox.
+  for (const id of ids) {
+    const [row] = await db.select().from(replyOutboxTable).where(eq(replyOutboxTable.id, id)).limit(1);
+    if (row) await attemptReply(message.socket, row);
+  }
+}
+async function prepareIncomingCommand(context: ProcessingContext, message: IncomingGroupMessage): Promise<void> {
+  const { tx } = context;
   const parsed = message.text ? parseCommand(message.text) : null;
   if (parsed) {
     logger.info(
@@ -283,7 +352,7 @@ export async function processIncomingCommand(
     });
   }
 
-  const [group] = await db
+  const [group] = await tx
     .select()
     .from(authorizedGroupsTable)
     .where(eq(authorizedGroupsTable.groupId, message.groupId))
@@ -297,7 +366,7 @@ export async function processIncomingCommand(
   if (!eligible) {
     if (parsed) {
       await writeCommandLog(
-        message.groupId,
+        tx,        message.groupId,
         message.senderJid,
         parsed.name,
         "blocked_group",
@@ -311,46 +380,49 @@ export async function processIncomingCommand(
     return;
   }
 
+  const senderAliases = [...new Set([message.senderJid, ...(message.senderAliases ?? [])].filter((jid): jid is string => Boolean(jid)))];
   const mentionedJids = [
     ...new Set(
       (message.mentionedJids ?? []).filter(
-        (jid) => typeof jid === "string" && jid.length > 0 && jid !== message.senderJid,
+        (jid) => typeof jid === "string" && jid.length > 0 && !senderAliases.includes(jid),
       ),
     ),
   ];
   const hasUserContent =
     message.hasUserContent ?? Boolean(message.text?.trim());
-  const [ownAfk] =
+  const ownAfkRows =
     message.senderJid && hasUserContent
-      ? await db
+      ? await tx
           .select()
           .from(afkStatusesTable)
           .where(
             and(
               eq(afkStatusesTable.groupId, message.groupId),
-              eq(afkStatusesTable.userJid, message.senderJid),
+              or(inArray(afkStatusesTable.userJid, senderAliases), sql`${afkStatusesTable.aliases} && ARRAY[${sql.join(senderAliases.map(jid => sql`${jid}`), sql`, `)}]::text[]`),
             ),
           )
-          .limit(1)
+          .orderBy(sql`${afkStatusesTable.activatedAt} DESC`)
       : [];
-  const afkMentions =
+  const ownAfk = ownAfkRows[0];
+  const candidateAfkMentions =
     mentionedJids.length > 0
-      ? await db
+      ? await tx
           .select()
           .from(afkStatusesTable)
           .where(
             and(
               eq(afkStatusesTable.groupId, message.groupId),
-              inArray(afkStatusesTable.userJid, mentionedJids),
+              or(inArray(afkStatusesTable.userJid, mentionedJids), sql`${afkStatusesTable.aliases} && ARRAY[${sql.join(mentionedJids.map(jid => sql`${jid}`), sql`, `)}]::text[]`),
             ),
           )
       : [];
+  const afkMentions = candidateAfkMentions.filter(row => !ownAfkRows.some(own => own.userJid === row.userJid));
   const isAfkActivation = parsed?.name === "afk";
   const hasAfkAction = Boolean(isAfkActivation || ownAfk || afkMentions.length);
   if (
     message.messageId &&
     (parsed || hasAfkAction) &&
-    !(await claimMessageEvent(message.groupId, message.messageId))
+    !(await claimMessageEvent(tx, message.groupId, message.messageId))
   ) {
     logger.debug(
       { groupId: message.groupId, messageId: message.messageId },
@@ -362,7 +434,7 @@ export async function processIncomingCommand(
   if (isAfkActivation) {
     if (!message.senderJid) {
       await writeCommandLog(
-        message.groupId,
+        tx,        message.groupId,
         null,
         "afk",
         "missing_sender",
@@ -374,88 +446,49 @@ export async function processIncomingCommand(
       );
       return;
     }
-    const reason = parsed.argumentsText || DEFAULT_AFK_REASON;
-    const [afkStatus] = await db
+    const reason = parsed.argumentsText.slice(0, 1000) || DEFAULT_AFK_REASON;
+    const canonicalJid = ownAfk?.userJid ?? message.senderJid;
+    const [afkStatus] = await tx
       .insert(afkStatusesTable)
       .values({
         groupId: message.groupId,
-        userJid: message.senderJid,
+        userJid: canonicalJid,
+        aliases: [...new Set([...senderAliases, ...ownAfkRows.flatMap(row => [row.userJid, ...row.aliases])])],
         reason,
         activatedAt: new Date(),
       })
       .onConflictDoUpdate({
         target: [afkStatusesTable.groupId, afkStatusesTable.userJid],
-        set: { reason, activatedAt: new Date() },
+        set: { reason, aliases: [...new Set([...senderAliases, ...ownAfkRows.flatMap(row => [row.userJid, ...row.aliases])])], activatedAt: new Date() },
       })
       .returning();
+    if (ownAfkRows.length > 1) await tx.delete(afkStatusesTable).where(and(eq(afkStatusesTable.groupId, message.groupId), inArray(afkStatusesTable.userJid, ownAfkRows.slice(1).map(row => row.userJid))));
     const mention = participantMention(message.senderJid);
-    const sendResult = await sendGroupReply(
-      message,
+    await enqueueGroupReply(context, message,
       `😴 ${mention} está AFK!\n\n📝 Motivo: ${afkStatus?.reason ?? reason}`,
-      { mentions: [message.senderJid], action: "afk_activated" },
-    );
-    const sent = sendResult.sent;
-    await writeCommandLog(
-      message.groupId,
-      message.senderJid,
-      "afk",
-      sent ? "afk_activated" : "afk_activation_send_failed",
-      null,
-      sendResult.failure,
-    );
-    publishEvent("afk.activated", {
-      groupId: message.groupId,
-      userJid: message.senderJid,
-      sent,
-    });
-    return;
+      { mentions: [message.senderJid], action: "afk_activated", commandName: "afk", acceptedStatus: "afk_activated", failureStatus: "afk_activation_send_failed" });
+
   }
 
-  if (ownAfk && message.senderJid && hasUserContent) {
+  if (!isAfkActivation && ownAfk && message.senderJid && hasUserContent) {
     const returnedAt = new Date();
-    const [removedAfk] = await db
+    const [removedAfk] = await tx
       .delete(afkStatusesTable)
       .where(
         and(
           eq(afkStatusesTable.groupId, message.groupId),
-          eq(afkStatusesTable.userJid, message.senderJid),
+          inArray(afkStatusesTable.userJid, ownAfkRows.map(row => row.userJid)),
         ),
       )
       .returning();
     if (removedAfk) {
       const duration = formatAfkDuration(
-        returnedAt.getTime() - removedAfk.activatedAt.getTime(),
+        returnedAt.getTime() - ownAfk.activatedAt.getTime(),
       );
-      const sendResult = await sendGroupReply(
-        message,
+      await enqueueGroupReply(context, message,
         `👋 Bem-vindo de volta, ${participantMention(message.senderJid)}!\n\n✅ Seu status AFK foi removido.\n\n⏱️ Você ficou AFK por: ${duration}.`,
-        { mentions: [message.senderJid], action: "afk_returned" },
-      );
-      const sent = sendResult.sent;
-      if (!sent) {
-        await db
-          .insert(afkStatusesTable)
-          .values({
-            groupId: removedAfk.groupId,
-            userJid: removedAfk.userJid,
-            reason: removedAfk.reason,
-            activatedAt: removedAfk.activatedAt,
-          })
-          .onConflictDoNothing();
-      }
-      await writeCommandLog(
-        message.groupId,
-        message.senderJid,
-        "afk",
-        sent ? "afk_returned" : "afk_return_send_failed",
-        null,
-        sendResult.failure,
-      );
-      publishEvent("afk.returned", {
-        groupId: message.groupId,
-        userJid: message.senderJid,
-        sent,
-      });
+        { mentions: [message.senderJid], action: "afk_returned", commandName: "afk", acceptedStatus: "afk_returned", failureStatus: "afk_return_send_failed" });
+
     }
   }
 
@@ -463,44 +496,33 @@ export async function processIncomingCommand(
     const uniqueAfkRows = [
       ...new Map(afkMentions.map((status) => [status.userJid, status])).values(),
     ];
+    const mentionFor = (status: typeof uniqueAfkRows[number]) => mentionedJids.find(jid => jid === status.userJid || status.aliases.includes(jid)) ?? status.userJid;
     const text = uniqueAfkRows
       .map(
         (status) =>
-          `😴 ${participantMention(status.userJid)} está AFK!\n\n📝 Motivo: ${status.reason.trim() || DEFAULT_AFK_REASON}`,
+          `😴 ${participantMention(mentionFor(status))} está AFK!\n\n📝 Motivo: ${status.reason.trim() || DEFAULT_AFK_REASON}`,
       )
       .join("\n\n");
-    const sendResult = await sendGroupReply(message, text, {
-      mentions: uniqueAfkRows.map((status) => status.userJid),
-      action: "afk_mention",
+    await enqueueGroupReply(context, message, text, {
+      mentions: [...new Set(uniqueAfkRows.map(mentionFor))], action: "afk_mention",
+      commandName: "afk_mention", acceptedStatus: "afk_mention_notified", failureStatus: "afk_mention_send_failed",
     });
-    const sent = sendResult.sent;
-    await writeCommandLog(
-      message.groupId,
-      message.senderJid,
-      "afk_mention",
-      sent ? "afk_mention_notified" : "afk_mention_send_failed",
-      null,
-      sendResult.failure,
-    );
-    publishEvent("afk.mentioned", {
-      groupId: message.groupId,
-      userJids: uniqueAfkRows.map((status) => status.userJid),
-      sent,
-    });
+
   }
 
-  if (!parsed) return;
+  if (!parsed || isAfkActivation) return;
 
-  const [command] = await db
+  const [command] = await tx
     .select()
     .from(commandsTable)
     .where(eq(commandsTable.name, parsed.name))
     .limit(1);
 
-  const isNativeCommandList = ["comandos", "menu"].includes(parsed.name);
-  if (command && !command.isActive && !isNativeCommandList) {
+  const isNativeCommandList = Boolean(command && ["comandos", "menu"].includes(parsed.name));
+  const isNativeStatus = parsed.name === "status";
+  if (command && !command.isActive && !isNativeStatus) {
     await writeCommandLog(
-      message.groupId,
+        tx,      message.groupId,
       message.senderJid,
       parsed.name,
       "inactive_command",
@@ -514,8 +536,13 @@ export async function processIncomingCommand(
   }
 
   let responseContent = command?.responseContent;
+  if (isNativeStatus) {
+    responseContent = whatsappState.status === "connected"
+      ? `🤖 *STATUS DO BOT*\n\n🔌 *Conexão:* ✅ Ativo\n⏱️ *Tempo conectado:* ${formatAfkDuration(Date.now() - (whatsappState.connectedAt ?? Date.now()))}`
+      : "🤖 *STATUS DO BOT*\n🔌 Conexão: indisponível";
+  }
   if (isNativeCommandList) {
-    const activeCommands = await db
+    const activeCommands = await tx
       .select({ name: commandsTable.name })
       .from(commandsTable)
       .where(
@@ -526,20 +553,20 @@ export async function processIncomingCommand(
       )
       .orderBy(commandsTable.name);
     const commandNames = new Set(activeCommands.map(({ name }) => name));
-    commandNames.add("afk");
+    for (const name of ["afk", "status"]) commandNames.add(name);
     const dynamicList = `Comandos disponíveis: ${[...commandNames]
       .sort((left, right) => left.localeCompare(right))
       .map((name) => `!${name}`)
       .join(", ")}`;
     const customIntro = command?.isActive ? command.responseContent.trim() : "";
     responseContent = customIntro
-      ? `${customIntro}\n\n${dynamicList}`
+      ? (customIntro.includes("{comandos}") ? customIntro.replaceAll("{comandos}", dynamicList) : `${customIntro}\n\n${dynamicList}`)
       : dynamicList;
   }
 
   if (!responseContent) {
     await writeCommandLog(
-      message.groupId,
+        tx,      message.groupId,
       message.senderJid,
       parsed.name,
       "unknown_command",
@@ -552,7 +579,7 @@ export async function processIncomingCommand(
     return;
   }
 
-  const [settings] = await db
+  const [settings] = await tx
     .select({ timezone: botSettingsTable.timezone })
     .from(botSettingsTable)
     .where(eq(botSettingsTable.id, "primary"))
@@ -566,38 +593,9 @@ export async function processIncomingCommand(
     timezone,
   });
 
-  const sendResult = await sendGroupReply(message, response, {
-    action: `command_${parsed.name}`,
-  });
-  const sent = sendResult.sent;
-  if (!sent) {
-    await writeCommandLog(
-      message.groupId,
-      message.senderJid,
-      parsed.name,
-      "send_failed",
-      command?.id ?? null,
-      sendResult.failure,
-    );
-    publishEvent("command.executed", {
-      groupId: message.groupId,
-      commandName: parsed.name,
-      status: "send_failed",
-    });
-    return;
-  }
-
-  await writeCommandLog(
-    message.groupId,
-    message.senderJid,
-    parsed.name,
-    "executed",
-    command?.id ?? null,
-  );
-  publishEvent("command.executed", {
-    groupId: message.groupId,
-    commandName: parsed.name,
-    status: "executed",
+  await enqueueGroupReply(context, message, response, {
+    action: `command_${parsed.name}`, commandName: parsed.name, commandId: command?.id,
+    acceptedStatus: "executed", failureStatus: "send_failed",
   });
 }
 
@@ -606,6 +604,17 @@ export async function upsertBotSettings(): Promise<void> {
     .insert(botSettingsTable)
     .values({ id: "primary" })
     .onConflictDoNothing();
+  await db.transaction(async tx => {
+    const [settings] = await tx.select().from(botSettingsTable).where(eq(botSettingsTable.id, "primary")).for("update");
+    if (settings?.seedVersion === 1) return;
+    await tx.insert(commandsTable).values([
+    { name: "liveon", description: "Anuncia a live", responseContent: "🔴 *BOB LOST ESTÁ AO VIVO!*\n\n🎮 Live iniciada na Twitch!\n\n📺 Assista agora:\nhttps://twitch.tv/ttv_boblost\n\n🔥 Cola na live e fortalece a comunidade!\n💬 Interage lá no chat!\n\n━━━━━━━━━━━━━━━━━━━━━━\n\n⚡ *BOB LOST LIVE SYSTEM*", isActive: true },
+    { name: "menu", description: "Menu principal", responseContent: "🎮 *BOB LOST BOT*\n\n👋 Bem-vindo ao sistema da comunidade!\n\n📌 Digite !comandos para ver todos os comandos disponíveis\n\n{comandos}", isActive: true },
+    { name: "comandos", description: "Lista de comandos ativos", responseContent: "📌 *LISTA COMPLETA DE COMANDOS*\n\n{comandos}\n\n📢 TODOS OS COMANDOS USAM !", isActive: true },
+    ...["jogos", "vip", "sociais"].map(name => ({ name, description: "Configure a resposta antes de ativar.", responseContent: "", isActive: false })),
+    ]).onConflictDoNothing();
+    await tx.update(botSettingsTable).set({seedVersion: 1}).where(eq(botSettingsTable.id, "primary"));
+  });
 }
 
 export async function getCommandCount(): Promise<number> {

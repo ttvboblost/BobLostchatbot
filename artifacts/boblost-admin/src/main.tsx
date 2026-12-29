@@ -19,3 +19,8 @@ createRoot(document.getElementById('root')!, {
     <App />
   </ErrorBoundary>,
 );
+
+// Never cache API data or authentication; installation is same-origin HTTPS only.
+if ('serviceWorker' in navigator && import.meta.env.PROD && location.protocol === 'https:' && !import.meta.env.VITE_API_BASE_URL) {
+  window.addEventListener('load', () => { void navigator.serviceWorker.register('/sw.js').catch(console.warn); });
+}

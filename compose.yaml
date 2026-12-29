@@ -1,0 +1,36 @@
+# Single host, persistent PostgreSQL, no public database port.
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: boblost
+      POSTGRES_USER: boblost
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure a private random hexadecimal password in .env}
+    volumes:
+      - boblost-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U boblost -d boblost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://boblost:${POSTGRES_PASSWORD}@postgres:5432/boblost
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?Configure a private random admin token}
+      SESSION_SECRET: ${SESSION_SECRET:?Preserve the existing secret when restoring a database}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
+      GOOGLE_ALLOWED_EMAILS: ${GOOGLE_ALLOWED_EMAILS:-}
+      PORT: "8080"
+      NODE_ENV: production
+    ports:
+      - "127.0.0.1:8080:8080"
+volumes:
+  boblost-data:

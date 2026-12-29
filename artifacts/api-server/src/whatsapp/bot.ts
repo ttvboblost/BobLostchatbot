@@ -5,9 +5,9 @@ import makeWASocketImport, {
 } from "@whiskeysockets/baileys";
 import { normalizeMessageContent } from "@whiskeysockets/baileys/lib/Utils/messages.js";
 import { eq } from "drizzle-orm";
-import { authorizedGroupsTable, db } from "@workspace/db";
+import { authorizedGroupsTable, botSettingsTable, db } from "@workspace/db";
 import { logger } from "../lib/logger.js";
-import { processIncomingCommand } from "../commands/service.js";
+import { processIncomingCommand, retryPendingReplies, recordReplyAcknowledgment } from "../commands/service.js";
 import { observeGroup } from "../groups/service.js";
 import { publishEvent } from "../websocket/hub.js";
 import { whatsappInstanceLock } from "./instance-lock.js";
@@ -16,7 +16,7 @@ import {
   loadPersistentAuthState,
   updateWhatsAppSessionStatus,
 } from "./persistent-auth.js";
-import { whatsappState, type ActiveSocket } from "./state.js";
+import { isBotReplyId, whatsappState, type ActiveSocket } from "./state.js";
 
 const makeWASocket: typeof makeWASocketImport =
   (makeWASocketImport as any).default ?? makeWASocketImport;
@@ -46,6 +46,26 @@ let checkingInstanceLock = false;
 let connectionGeneration = 0;
 let connectedSocketGeneration = 0;
 const observedGroupIds = new Set<string>();
+const groupIdentities = new Map<string, { expires: number; identities: Map<string, string[]> }>();
+async function expandAliases(socket: ActiveSocket, group: string, jids: string[]): Promise<string[]> {
+  let cached = groupIdentities.get(group);
+  if (!cached || cached.expires < Date.now()) {
+    const identities = new Map<string, string[]>();
+    try {
+      const metadata = await socket.groupMetadata(group);
+      for (const member of metadata.participants ?? []) {
+        const aliases = [...new Set([member.id, member.lid, member.jid].map(normalizeParticipant).filter((jid): jid is string => Boolean(jid)))];
+        for (const alias of aliases) identities.set(alias, aliases);
+      }
+    } catch { /* key participantAlt still supplies reliable identity if available */ }
+    cached = { expires: Date.now() + 300_000, identities };
+    groupIdentities.set(group, cached);
+    if (groupIdentities.size > 500) groupIdentities.delete(groupIdentities.keys().next().value!);
+  }
+  return [...new Set(jids.flatMap(jid => [jid, ...(cached!.identities.get(jid) ?? [])]))];
+}
+let messageQueue = Promise.resolve();
+let credentialWrites = Promise.resolve();
 type ConnectedSocketSnapshot = {
   socket: ActiveSocket;
   generation: number;
@@ -159,7 +179,7 @@ function scheduleInstanceLockRetry(): void {
   if (!shouldReconnect || instanceLockRetryTimer) return;
   instanceLockRetryTimer = setTimeout(() => {
     instanceLockRetryTimer = null;
-    void startWhatsAppBot().catch((error: unknown) => {
+    void startWhatsAppBot(false).catch((error: unknown) => {
       logger.error(
         safeErrorDetails(error),
         "Falha ao tentar assumir o controle da sessão WhatsApp",
@@ -187,7 +207,12 @@ function monitorInstanceLock(): void {
         isStarting = false;
         const socket = whatsappState.sock;
         whatsappState.sock = null;
+        clearQrExpiryTimer();
+        whatsappState.qr = null;
+        whatsappState.qrTimestamp = null;
+        whatsappState.qrExpiresAt = null;
         whatsappState.status = "disconnected";
+        whatsappState.connectedAt = null;
         whatsappState.lastError =
           "O controle exclusivo da sessão foi perdido; a conexão será retomada após a liberação do PostgreSQL.";
         socket?.end(new Error("Propriedade exclusiva da sessão perdida."));
@@ -303,10 +328,32 @@ export function createResilientSocketAdapter(
   };
 }
 
-const resilientSocket = createResilientSocketAdapter(
-  getConnectedSocketSnapshot,
-  waitForConnectedSocketAfter,
-);
+// Durable reply retries use the currently connected socket, not an indefinite
+// wait on a dead connection. The legacy resilient adapter remains testable.
+const resilientSocket: ActiveSocket = {
+  async sendMessage(jid, content, options) {
+    const snapshot = getConnectedSocketSnapshot();
+    if (!snapshot) throw new Error("WhatsApp is disconnected");
+    return snapshot.socket.sendMessage(jid, content, options);
+  },
+  async groupMetadata(jid) {
+    const snapshot = getConnectedSocketSnapshot();
+    if (!snapshot) throw new Error("WhatsApp is disconnected");
+    return snapshot.socket.groupMetadata(jid);
+  },
+  async logout() { await getConnectedSocketSnapshot()?.socket.logout(); },
+  end(error) { getConnectedSocketSnapshot()?.socket.end(error); },
+  getSendDiagnostics() {
+    const snapshot = getConnectedSocketSnapshot();
+    return { connected: Boolean(snapshot), generation: snapshot?.generation ?? null };
+  },
+};
+const replyRetryTimer = setInterval(() => {
+  if (whatsappInstanceLock.isHeld() && getConnectedSocketSnapshot()) {
+    void retryPendingReplies(resilientSocket).catch(() => logger.warn("Falha ao verificar fila de respostas"));
+  }
+}, 10_000);
+replyRetryTimer.unref();
 
 async function getBaileysVersion(): Promise<[number, number, number]> {
   if (cachedVersion) return cachedVersion;
@@ -392,13 +439,14 @@ async function processMessages(
   }>,
 ): Promise<void> {
   for (const message of messages) {
-    if (!message.message || message.key.fromMe) continue;
+    if (!message.message || !isManualIncomingMessage(message.key)) continue;
     const groupId = message.key.remoteJid;
     if (!groupId?.endsWith("@g.us")) continue;
 
     const messageId = message.key.id;
-    if (!messageId || whatsappState.processedIds.has(messageId)) continue;
-    whatsappState.processedIds.add(messageId);
+    if (!messageId) continue;
+    const eventId = groupId + ":" + messageId;
+    if (whatsappState.processedIds.has(eventId)) continue;
     if (whatsappState.processedIds.size > 1000) {
       const oldestIds = Array.from(whatsappState.processedIds).slice(0, 200);
       for (const id of oldestIds) whatsappState.processedIds.delete(id);
@@ -429,22 +477,25 @@ async function processMessages(
       content,
       message.messageStubType,
     );
-    if (!text?.trim() && mentionedJids.length === 0 && !hasUserContent) {
+    if (!hasUserContent) {
       continue;
     }
 
+    const senderJid = normalizeParticipant(message.key.participant ?? message.key.participantAlt ?? (message.key.fromMe ? socket.user?.id : null));
+    const senderJids = [message.key.participant, message.key.participantAlt, ...(message.key.fromMe ? [socket.user?.id, socket.user?.lid] : [])].map(normalizeParticipant).filter((jid): jid is string => Boolean(jid));
     try {
       await processIncomingCommand({
         socket: resilientSocket,
         groupId,
-        senderJid:
-          message.key.participant ?? message.key.participantAlt ?? null,
+        senderJid,
+        senderAliases: await expandAliases(socket, groupId, senderJids),
         senderName: message.pushName ?? null,
         text: text?.trim() ? text : null,
         messageId,
-        mentionedJids,
+        mentionedJids: mentionedJids.map(normalizeParticipant).filter((jid): jid is string => Boolean(jid)),
         hasUserContent,
       });
+      whatsappState.processedIds.add(eventId);
     } catch (error) {
       logger.error(
         {
@@ -462,6 +513,16 @@ async function processMessages(
       });
     }
   }
+}
+
+export function isManualIncomingMessage(key: { fromMe?: boolean | null; id?: string | null }): boolean {
+  return !key.fromMe || !isBotReplyId(key.id);
+}
+
+export function normalizeParticipant(jid: string | null | undefined): string | null {
+  if (!jid) return null;
+  const normalized = jid.replace(/:\d+@/, "@").replace(/@c\.us$/, "@s.whatsapp.net");
+  return /@(s\.whatsapp\.net|lid)$/.test(normalized) ? normalized : null;
 }
 
 export function extractMentionedJids(content: unknown): string[] {
@@ -502,12 +563,14 @@ export function hasNormalUserContent(
 ): boolean {
   if (messageStubType) return false;
   if (typeof content !== "object" || content === null) return false;
-  const systemFields = new Set([
-    "messageContextInfo",
-    "protocolMessage",
-    "senderKeyDistributionMessage",
+  const userFields = new Set([
+    "conversation", "extendedTextMessage", "imageMessage", "videoMessage",
+    "audioMessage", "documentMessage", "stickerMessage", "contactMessage",
+    "contactsArrayMessage", "locationMessage", "liveLocationMessage",
+    "pollCreationMessage", "pollCreationMessageV2", "pollCreationMessageV3",
+    "buttonsResponseMessage", "listResponseMessage", "templateButtonReplyMessage",
   ]);
-  return Object.keys(content).some((field) => !systemFields.has(field));
+  return Object.entries(content).some(([field, value]) => userFields.has(field) && value != null);
 }
 
 async function openWhatsAppConnection(): Promise<void> {
@@ -529,6 +592,7 @@ async function openWhatsAppConnection(): Promise<void> {
   publishEvent("whatsapp.reconnecting", { attempt: reconnectAttempt });
 
   try {
+    await credentialWrites;
     const version = await getBaileysVersion();
     const { state, saveCreds } = await loadPersistentAuthState();
     if (!shouldReconnect || generation !== connectionGeneration) {
@@ -553,7 +617,10 @@ async function openWhatsAppConnection(): Promise<void> {
     whatsappState.sock = activeSocket;
 
     socket.ev.on("creds.update", () => {
-      void saveCreds().catch((error: unknown) => {
+      if (generation !== connectionGeneration || whatsappState.sock !== activeSocket) return;
+      credentialWrites = credentialWrites.then(async () => {
+        await saveCreds();
+      }).catch((error: unknown) => {
         logger.error(
           safeErrorDetails(error),
           "Falha ao persistir credenciais do WhatsApp",
@@ -627,6 +694,7 @@ async function openWhatsAppConnection(): Promise<void> {
           }
         }, STABLE_CONNECTION_RESET_MS);
         whatsappState.status = "connected";
+        whatsappState.connectedAt = Date.now();
         connectedSocketGeneration = generation;
         whatsappState.qr = null;
         whatsappState.qrTimestamp = null;
@@ -655,6 +723,7 @@ async function openWhatsAppConnection(): Promise<void> {
         }
         isStarting = false;
         whatsappState.status = "disconnected";
+        whatsappState.connectedAt = null;
         whatsappState.qr = null;
         whatsappState.qrTimestamp = null;
         whatsappState.qrExpiresAt = null;
@@ -673,6 +742,7 @@ async function openWhatsAppConnection(): Promise<void> {
         publishEvent("whatsapp.disconnected", { statusCode: statusCode ?? null });
         if (statusCode !== undefined && FATAL_DISCONNECT_CODES.has(statusCode)) {
           shouldReconnect = false;
+          void db.update(botSettingsTable).set({ desiredConnection: false }).where(eq(botSettingsTable.id, "primary")).catch(() => logger.warn("Falha ao persistir estado de desconexão"));
           whatsappState.status = "error";
           whatsappState.lastError =
             statusCode === DisconnectReason.connectionReplaced
@@ -702,6 +772,14 @@ async function openWhatsAppConnection(): Promise<void> {
       }
     });
 
+    socket.ev.on("messages.update", updates => {
+      if (generation !== connectionGeneration || whatsappState.sock !== activeSocket) return;
+      for (const {key, update} of updates) {
+        if (key.fromMe && key.id && isBotReplyId(key.id) && typeof update.status === "number" && update.status >= 3) {
+          void recordReplyAcknowledgment(key.id, key.remoteJid ?? null, update.status).catch(() => logger.warn("Falha ao registrar ACK"));
+        }
+      }
+    });
     socket.ev.on("messages.upsert", ({ messages, type }) => {
       if (
         generation !== connectionGeneration ||
@@ -710,7 +788,10 @@ async function openWhatsAppConnection(): Promise<void> {
         return;
       }
       if (type !== "notify") return;
-      void processMessages(activeSocket, messages).catch((error: unknown) => {
+      messageQueue = messageQueue.then(async () => {
+        if (generation !== connectionGeneration || whatsappState.sock !== activeSocket) return;
+        await processMessages(activeSocket, messages);
+      }).catch((error: unknown) => {
         logger.error(
           safeErrorDetails(error),
           "Erro ao processar mensagens recebidas",
@@ -738,8 +819,10 @@ async function openWhatsAppConnection(): Promise<void> {
   }
 }
 
-export async function startWhatsAppBot(): Promise<void> {
-  shouldReconnect = true;
+export async function startWhatsAppBot(manual = true): Promise<void> {
+  if (manual) await db.update(botSettingsTable).set({ desiredConnection: true }).where(eq(botSettingsTable.id, "primary"));
+  const [settings] = await db.select({ desired: botSettingsTable.desiredConnection }).from(botSettingsTable).where(eq(botSettingsTable.id, "primary"));
+  shouldReconnect = settings?.desired !== false;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -749,6 +832,7 @@ export async function startWhatsAppBot(): Promise<void> {
     instanceLockRetryTimer = null;
   }
   if (!(await ensureInstanceLock())) return;
+  if (!shouldReconnect) return;
   await openWhatsAppConnection();
 }
 
@@ -760,6 +844,7 @@ export async function disconnectWhatsApp(): Promise<void> {
   if (!whatsappInstanceLock.isHeld()) {
     throw new Error("Esta instância não controla a sessão WhatsApp.");
   }
+  await db.update(botSettingsTable).set({ desiredConnection: false }).where(eq(botSettingsTable.id, "primary"));
   shouldReconnect = false;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -780,22 +865,17 @@ export async function disconnectWhatsApp(): Promise<void> {
   whatsappState.qrExpired = false;
   whatsappState.lastError = null;
   whatsappState.status = "disconnected";
+        whatsappState.connectedAt = null;
   isStarting = false;
 
-  try {
-    await updateWhatsAppSessionStatus(false);
-  } catch (error) {
-    logger.error(
-      safeErrorDetails(error),
-      "Falha ao atualizar status persistido do WhatsApp",
-    );
-  }
   try {
     socket?.end(new Error("Conexão encerrada pelo administrador."));
   } catch (error) {
     logger.warn({ errorName: error instanceof Error ? error.name : "UnknownError" }, "Falha ao encerrar socket do WhatsApp");
   }
 
+  await credentialWrites;
+  await updateWhatsAppSessionStatus(false);
   publishEvent("whatsapp.disconnected", { manual: true });
   logger.info("WhatsApp desconectado pelo administrador; sessão preservada");
 }
@@ -804,6 +884,7 @@ export async function restartWhatsApp(): Promise<void> {
   if (!whatsappInstanceLock.isHeld()) {
     throw new Error("Esta instância não controla a sessão WhatsApp.");
   }
+  await db.update(botSettingsTable).set({ desiredConnection: true }).where(eq(botSettingsTable.id, "primary"));
   shouldReconnect = false;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -825,15 +906,9 @@ export async function restartWhatsApp(): Promise<void> {
   whatsappState.lastError = null;
   whatsappState.status = "connecting";
   isStarting = false;
-  try {
-    await updateWhatsAppSessionStatus(false);
-  } catch (error) {
-    logger.error(
-      safeErrorDetails(error),
-      "Falha ao atualizar status antes da reinicialização",
-    );
-  }
   socket?.end(new Error("Conexão reiniciada pelo administrador."));
+  await credentialWrites;
+  await updateWhatsAppSessionStatus(false);
   publishEvent("whatsapp.restarting", { manual: true });
   shouldReconnect = true;
   await openWhatsAppConnection();
@@ -843,6 +918,7 @@ export async function unlinkWhatsApp(): Promise<void> {
   if (!whatsappInstanceLock.isHeld()) {
     throw new Error("Esta instância não controla a sessão WhatsApp.");
   }
+  await db.update(botSettingsTable).set({ desiredConnection: false }).where(eq(botSettingsTable.id, "primary"));
   shouldReconnect = false;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -864,6 +940,7 @@ export async function unlinkWhatsApp(): Promise<void> {
   whatsappState.qrExpired = false;
   whatsappState.lastError = null;
   whatsappState.status = "disconnected";
+        whatsappState.connectedAt = null;
   isStarting = false;
 
   try {
@@ -878,6 +955,7 @@ export async function unlinkWhatsApp(): Promise<void> {
       "Falha ao encerrar socket durante desvinculação explícita",
     );
   }
+  await credentialWrites;
   await deletePersistentAuthState();
   publishEvent("whatsapp.disconnected", { manual: true, sessionDeleted: true });
   logger.info("Sessão do WhatsApp removida por ação administrativa explícita");

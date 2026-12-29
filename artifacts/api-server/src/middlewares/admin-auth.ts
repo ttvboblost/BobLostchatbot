@@ -4,7 +4,7 @@ import { hasValidAdminSession } from "./admin-session.js";
 
 const requestCounts = new Map<string, { count: number; resetsAt: number }>();
 const WINDOW_MS = 15 * 60 * 1000;
-const MAX_REQUESTS = 120;
+const MAX_REQUESTS = 900; // allows authenticated status polling
 const LOGIN_WINDOW_MS = 60 * 1000;
 const MAX_LOGIN_REQUESTS = 10;
 const loginRequestCounts = new Map<string, { count: number; resetsAt: number }>();
@@ -52,6 +52,7 @@ export const adminRateLimit: RequestHandler = (req, res, next) => {
 export const adminLoginRateLimit: RequestHandler = (req, res, next) => {
   const now = Date.now();
   const key = req.ip ?? "unknown";
+  for (const [ip, entry] of loginRequestCounts) if (entry.resetsAt <= now) loginRequestCounts.delete(ip);
   const current = loginRequestCounts.get(key);
   if (!current || current.resetsAt <= now) {
     loginRequestCounts.set(key, { count: 1, resetsAt: now + LOGIN_WINDOW_MS });
@@ -69,13 +70,13 @@ export const adminLoginRateLimit: RequestHandler = (req, res, next) => {
   next();
 };
 
-export const requireAdmin: RequestHandler = (req, res, next) => {
+export const requireAdmin: RequestHandler = async (req, res, next) => {
   const authorization = req.header("authorization") ?? "";
   const match = /^Bearer\s+(.+)$/i.exec(authorization);
 
   if (
     !(match && isAdminTokenValid(match[1] ?? "")) &&
-    !hasValidAdminSession(req)
+    !(await hasValidAdminSession(req))
   ) {
     res.status(401).json({
       success: false,

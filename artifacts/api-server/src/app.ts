@@ -1,3 +1,6 @@
+import path from "node:path";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import express, { type Express } from "express";
 import cors from "cors";
 import pinoHttp from "pino-http";
@@ -53,7 +56,20 @@ app.use((_, res, next) => {
 });
 app.use(express.json({ limit: "1mb", strict: true }));
 
-app.use("/api", router);
+app.use("/api", (_req, res, next) => { res.setHeader("Cache-Control", "no-store"); next(); }, router);
+app.use("/api", (_req, res) => { res.status(404).json({ success: false, error: { code: "NOT_FOUND", message: "Rota não encontrada" } }); });
+
+// Same-origin dashboard; avoids cross-site session/QR issues.
+const webDist = process.env.WEB_DIST || fileURLToPath(new URL("../../boblost-admin/dist/public/", import.meta.url));
+if (existsSync(path.join(webDist, "index.html"))) {
+  app.use(express.static(webDist, { index: false, setHeaders(res, file) {
+    if (file.endsWith("sw.js") || file.endsWith(".html")) res.setHeader("Cache-Control", "no-store");
+  } }));
+  app.get(["/", "/commands", "/groups", "/activity", "/whatsapp"], (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.sendFile(path.join(webDist, "index.html"));
+  });
+}
 
 const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
   const statusCode =
@@ -65,7 +81,7 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
     error.status < 500
       ? error.status
       : 500;
-  logger.error({ err: error }, "Erro não tratado na API");
+  logger.error({ errorName: error instanceof Error ? error.name : "UnknownError", statusCode }, "Erro não tratado na API");
   if (res.headersSent) return;
   res.status(statusCode).json({
     success: false,

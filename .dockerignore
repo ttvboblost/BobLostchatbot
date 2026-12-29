@@ -1,0 +1,11 @@
+.git
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+.env
+.env.*
+*.pem
+*.key
+*.dump
+.auth
+auth_info_baileys

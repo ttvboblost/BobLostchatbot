@@ -15,9 +15,10 @@ test(
       commandsTable,
       db,
       pool,
+      replyOutboxTable,
     } = await import("@workspace/db");
     const { and, eq, inArray } = await import("drizzle-orm");
-    const { processIncomingCommand } = await import("./service.js");
+    const { processIncomingCommand, retryPendingReplies, recordReplyAcknowledgment, upsertBotSettings } = await import("./service.js");
     closeDatabase = () => pool.end();
 
     const groupId = `${randomUUID().replaceAll("-", "")}-test@g.us`;
@@ -34,6 +35,7 @@ test(
           });
         }
         replies.push({ jid, text: content.text });
+        return { key: { id: "test" } };
       },
       getSendDiagnostics: () => ({ connected: true, generation: 7 }),
       groupMetadata: async () => ({ subject: "Test group" }),
@@ -42,6 +44,7 @@ test(
     };
 
     try {
+      await upsertBotSettings();
       await db.insert(authorizedGroupsTable).values({
         groupId,
         groupName: "Test group",
@@ -125,6 +128,9 @@ test(
       });
       assert.equal(replies.length, 3, "unapproved groups must not receive replies");
 
+      const [pending] = await db.select().from(replyOutboxTable).where(and(eq(replyOutboxTable.groupId, groupId), eq(replyOutboxTable.status, "pending")));
+      assert.ok(pending, "failed reply must persist for retry");
+      assert.equal(pending.attempts, 1);
       const logs = await db
         .select({ status: commandLogsTable.status })
         .from(commandLogsTable)
@@ -152,11 +158,28 @@ test(
       assert.equal(diagnostic?.errorContext?.destinationJid, groupId);
       assert.equal(diagnostic?.errorContext?.socketConnectedBefore, true);
       assert.equal(diagnostic?.errorContext?.socketGenerationBefore, 7);
+      await db.update(replyOutboxTable).set({nextAttemptAt: new Date(0)}).where(eq(replyOutboxTable.id, pending.id));
+      await retryPendingReplies({ ...socket, sendMessage: async (jid, content, options) => {
+        assert.equal(jid, groupId);
+        assert.equal(options?.messageId, pending.id);
+        assert.equal(content.text, "SIMULATED_SEND_FAILURE");
+        return { key: { id: pending.id } };
+      } });
+      const [accepted] = await db.select().from(replyOutboxTable).where(eq(replyOutboxTable.id, pending.id));
+      assert.equal(accepted?.status, "accepted");
+      await recordReplyAcknowledgment(pending.id, groupId, 3);
+      const [delivered] = await db.select().from(replyOutboxTable).where(eq(replyOutboxTable.id, pending.id));
+      assert.equal(delivered?.status, "delivered");
+      assert.equal(delivered?.text, "");
+      const [logAfterRetry] = await db.select().from(commandLogsTable).where(eq(commandLogsTable.id, pending.commandLogId!));
+      assert.equal(logAfterRetry?.status, "executed");
+
     } catch (error) {
       primaryError = error;
       throw error;
     } finally {
       try {
+        await db.delete(replyOutboxTable).where(inArray(replyOutboxTable.groupId, [groupId, blockedGroupId]));
         await db
           .delete(commandLogsTable)
           .where(inArray(commandLogsTable.groupId, [groupId, blockedGroupId]));

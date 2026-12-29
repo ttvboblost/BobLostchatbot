@@ -18,7 +18,7 @@ test(
   { skip: !canRunDatabaseTest },
   async () => {
     const [
-      { afkStatusesTable, authorizedGroupsTable, commandLogsTable, db, pool, processedMessageEventsTable },
+      { afkStatusesTable, authorizedGroupsTable, commandLogsTable, db, pool, processedMessageEventsTable, replyOutboxTable },
       { and, eq, inArray },
       { processIncomingCommand },
     ] = await Promise.all([
@@ -33,6 +33,7 @@ test(
     const groupB = `${suffix}b@g.us`;
     const userA = `${suffix}1@s.whatsapp.net`;
     const userB = `${suffix}2@lid`;
+    const userBAlias = `${suffix}2@s.whatsapp.net`;
     const userC = `${suffix}3@s.whatsapp.net`;
     const otherUser = `${suffix}4@s.whatsapp.net`;
     const sent: Array<{ jid: string; text: string; mentions?: string[] }> = [];
@@ -56,6 +57,7 @@ test(
       text: string | null;
       messageId: string;
       mentionedJids?: string[];
+      senderAliases?: string[];
       hasUserContent?: boolean;
     }) => ({
       socket,
@@ -97,6 +99,7 @@ test(
         input({
           groupId: groupA,
           senderJid: userB,
+          senderAliases: [userB, userBAlias],
           text: "!afk",
           messageId: `afk-default-${suffix}`,
         }),
@@ -125,14 +128,14 @@ test(
           senderJid: otherUser,
           text: "@afk",
           messageId: `mention-many-${suffix}`,
-          mentionedJids: [userA, userA, userB, userC],
+          mentionedJids: [userA, userA, userBAlias, userC],
           hasUserContent: true,
         }),
       );
       assert.equal(sent.length, beforeMentionCount + 1);
       const multiMentionReply = sent.at(-1);
       assert.equal(multiMentionReply?.jid, groupA);
-      assert.deepEqual(new Set(multiMentionReply?.mentions), new Set([userA, userB]));
+      assert.deepEqual(new Set(multiMentionReply?.mentions), new Set([userA, userBAlias]));
       assert.ok(multiMentionReply?.text.includes("vou jogar"));
       assert.ok(multiMentionReply?.text.includes("Não informou um motivo."));
       assert.ok(!multiMentionReply?.text.includes("grupo B"));
@@ -198,7 +201,7 @@ test(
       await processIncomingCommand(
         input({
           groupId: groupA,
-          senderJid: userB,
+          senderJid: userBAlias,
           text: "figurinha",
           messageId: `return-sticker-${suffix}`,
           hasUserContent: true,
@@ -237,6 +240,7 @@ test(
       throw error;
     } finally {
       try {
+        await db.delete(replyOutboxTable).where(inArray(replyOutboxTable.groupId, [groupA, groupB]));
         await db
           .delete(processedMessageEventsTable)
           .where(inArray(processedMessageEventsTable.groupId, [groupA, groupB]));

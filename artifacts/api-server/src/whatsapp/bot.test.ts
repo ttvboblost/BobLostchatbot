@@ -4,6 +4,8 @@ import {
   createResilientSocketAdapter,
   extractMentionedJids,
   hasNormalUserContent,
+  isManualIncomingMessage,
+  normalizeParticipant,
 } from "./bot.js";
 import type { ActiveSocket } from "./state.js";
 
@@ -89,4 +91,19 @@ test("retries a transient Baileys send after reconnect with the same message ID"
     connected: true,
     generation: 2,
   });
+});
+
+test("accepts manually sent commands from linked account but not bot reply IDs", () => {
+  assert.equal(isManualIncomingMessage({ fromMe: true, id: "MANUAL" }), true);
+  assert.equal(isManualIncomingMessage({ fromMe: true, id: "BAE5B10C" + "A".repeat(24) }), false);
+  assert.equal(isManualIncomingMessage({ fromMe: false, id: "BAE5B10C" + "A".repeat(24) }), true);
+  assert.equal(normalizeParticipant("5511912345678:2@s.whatsapp.net"), "5511912345678@s.whatsapp.net");
+  assert.equal(normalizeParticipant("12345@lid"), "12345@lid");
+  assert.equal(normalizeParticipant("12345@g.us"), null);
+});
+test("reactions, edits, and device metadata do not remove AFK", () => {
+  assert.equal(hasNormalUserContent({ reactionMessage: {} }), false);
+  assert.equal(hasNormalUserContent({ protocolMessage: { editedMessage: { conversation: "edited" } } }), false);
+  assert.equal(hasNormalUserContent({ messageContextInfo: {}, senderKeyDistributionMessage: {} }), false);
+  assert.equal(hasNormalUserContent({ conversation: "ola" }), true);
 });

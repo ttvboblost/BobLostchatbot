@@ -1,5 +1,5 @@
 import { Router, type IRouter, type Response } from "express";
-import { eq, gte, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import QRCode from "qrcode";
 import {
   disconnectWhatsApp,
@@ -13,11 +13,18 @@ import {
   authorizedGroupsTable,
   commandLogsTable,
   commandsTable,
+  replyOutboxTable,
   db,
 } from "@workspace/db";
 import { recordAdminAudit } from "../lib/admin-audit.js";
 
 const router: IRouter = Router();
+let connectionAction = Promise.resolve();
+function serializeConnectionAction(action: () => Promise<void>): Promise<void> {
+  const result = connectionAction.then(action);
+  connectionAction = result.catch(() => {});
+  return result;
+}
 
 function requireWhatsAppOwner(
   res: Response,
@@ -37,11 +44,11 @@ function requireWhatsAppOwner(
 router.get("/overview", async (_req, res): Promise<void> => {
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const [commands, activeCommands, groups, recentCommands] = await Promise.all([
-    db.select({ count: sql<number>`count(*)::int` }).from(commandsTable),
+    db.select({ count: sql<number>`count(*)::int` }).from(commandsTable).where(notInArray(commandsTable.name, ["afk", "status"])),
     db
       .select({ count: sql<number>`count(*)::int` })
       .from(commandsTable)
-      .where(eq(commandsTable.isActive, true)),
+      .where(and(eq(commandsTable.isActive, true), notInArray(commandsTable.name, ["afk", "status"]))),
     db
       .select({ count: sql<number>`count(*)::int` })
       .from(authorizedGroupsTable)
@@ -49,7 +56,7 @@ router.get("/overview", async (_req, res): Promise<void> => {
     db
       .select({ count: sql<number>`count(*)::int` })
       .from(commandLogsTable)
-      .where(gte(commandLogsTable.createdAt, since)),
+      .where(and(gte(commandLogsTable.createdAt, since), inArray(commandLogsTable.status, ["executed", "afk_activated", "afk_returned", "afk_mention_notified"]))),
   ]);
 
   res.json({
@@ -68,12 +75,23 @@ router.get("/overview", async (_req, res): Promise<void> => {
         ? new Date(whatsappState.qrExpiresAt).toISOString()
         : null,
       lastError: whatsappState.lastError,
-      commandCount: commands[0]?.count ?? 0,
-      activeCommandCount: activeCommands[0]?.count ?? 0,
+      commandCount: (commands[0]?.count ?? 0) + 2,
+      activeCommandCount: (activeCommands[0]?.count ?? 0) + 2,
       authorizedGroupCount: groups[0]?.count ?? 0,
       recentCommandCount: recentCommands[0]?.count ?? 0,
     },
   });
+});
+
+router.get("/whatsapp/queue", async (_req, res) => {
+  const rows = await db.select({ status: replyOutboxTable.status, count: sql<number>`count(*)::int` })
+    .from(replyOutboxTable).where(gte(replyOutboxTable.createdAt, new Date(Date.now() - 86_400_000)))
+    .groupBy(replyOutboxTable.status);
+  const counts = Object.fromEntries(rows.map(row => [row.status, row.count]));
+  res.json({ success: true, data: {
+    pending: counts.pending ?? 0, accepted: counts.accepted ?? 0,
+    delivered: counts.delivered ?? 0, failed: (counts.failed ?? 0) + (counts.blocked ?? 0),
+  } });
 });
 
 router.get("/whatsapp", (_req, res) => {
@@ -116,7 +134,7 @@ router.get("/whatsapp/qr", async (_req, res): Promise<void> => {
     return;
   }
 
-  const qr = whatsappState.qr;
+  const qr = whatsappState.qrExpiresAt && whatsappState.qrExpiresAt > Date.now() ? whatsappState.qr : null;
   const qrSvg = qr
     ? await QRCode.toString(qr, { type: "svg", margin: 1, errorCorrectionLevel: "M" })
     : null;
@@ -138,7 +156,7 @@ router.get("/whatsapp/qr", async (_req, res): Promise<void> => {
 });
 
 router.post("/whatsapp/connect", async (_req, res): Promise<void> => {
-  await startWhatsAppBot();
+  await serializeConnectionAction(startWhatsAppBot);
   await recordAdminAudit({
     action: "whatsapp.connect",
     resourceType: "whatsapp_session",
@@ -156,7 +174,7 @@ router.post("/whatsapp/connect", async (_req, res): Promise<void> => {
 
 router.post("/whatsapp/disconnect", async (_req, res): Promise<void> => {
   if (!requireWhatsAppOwner(res)) return;
-  await disconnectWhatsApp();
+  await serializeConnectionAction(disconnectWhatsApp);
   await recordAdminAudit({
     action: "whatsapp.disconnect",
     resourceType: "whatsapp_session",
@@ -173,7 +191,7 @@ router.post("/whatsapp/disconnect", async (_req, res): Promise<void> => {
 
 router.post("/whatsapp/restart", async (_req, res): Promise<void> => {
   if (!requireWhatsAppOwner(res)) return;
-  await restartWhatsApp();
+  await serializeConnectionAction(restartWhatsApp);
   await recordAdminAudit({
     action: "whatsapp.restart",
     resourceType: "whatsapp_session",
@@ -187,7 +205,7 @@ router.post("/whatsapp/restart", async (_req, res): Promise<void> => {
 
 router.post("/whatsapp/unlink", async (_req, res): Promise<void> => {
   if (!requireWhatsAppOwner(res)) return;
-  await unlinkWhatsApp();
+  await serializeConnectionAction(unlinkWhatsApp);
   await recordAdminAudit({
     action: "whatsapp.unlink",
     resourceType: "whatsapp_session",

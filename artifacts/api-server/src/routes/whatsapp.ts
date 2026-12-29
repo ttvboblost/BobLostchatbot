@@ -34,7 +34,7 @@ router.get("/qr", adminRateLimit, requireAdmin, async (_req, res): Promise<void>
     return;
   }
 
-  const qr = whatsappState.qr;
+  const qr = whatsappState.qrExpiresAt && whatsappState.qrExpiresAt > Date.now() ? whatsappState.qr : null;
   const qrSvg = qr
     ? await QRCode.toString(qr, {
         type: "svg",
