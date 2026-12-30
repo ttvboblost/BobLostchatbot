@@ -13,6 +13,7 @@ import {
 } from "@workspace/db";
 import { greetingFor, extractStreamLinks, conversationReply } from "../automations/community.js";
 import { QuietConversation } from "../automations/quiet-conversation.js";
+import { TEST_HEARTBEAT_GROUP,TEST_HEARTBEAT_INTERVAL_MS,TEST_HEARTBEAT_ACTION,TEST_HEARTBEAT_MARKER,TEST_HEARTBEAT_TEXT,isTestHeartbeatGroup,testHeartbeatDue } from "../automations/test-heartbeat.js";
 import { registerStreams } from "../automations/stream-registration.js";
 import { buildPingResponse } from "../whatsapp/ping.js";
 import { whatsappState, type ActiveSocket } from "../whatsapp/state.js";
@@ -243,7 +244,7 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
   try {
     const [reply] = await db.select().from(replyOutboxTable).where(and(eq(replyOutboxTable.id, input.id), eq(replyOutboxTable.status, "pending"))).limit(1);
     if (!reply) return;
-    const [group] = await db.select({ allowed: authorizedGroupsTable.isAuthorized })
+    const [group] = await db.select({ allowed: authorizedGroupsTable.isAuthorized, name:authorizedGroupsTable.groupName })
       .from(authorizedGroupsTable).where(eq(authorizedGroupsTable.groupId, reply.groupId)).limit(1);
     if (!group?.allowed || !reply.groupId.endsWith("@g.us")) {
       await finishReply(reply, "blocked", { errorName: "BlockedGroup", errorMessage: "Grupo não autorizado", context: reply.diagnosticContext ?? {} });
@@ -252,11 +253,18 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
     }
     const [panelRow] = await db.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
     const panel=readPanelConfig(panelRow?.config);
-    const autoGated=reply.action.startsWith("command_") || reply.action.startsWith("afk_") || reply.action.startsWith("automation_faq_") || reply.action==="automation_rules" || reply.action.startsWith("community_");
+    const autoGated=reply.action.startsWith("command_") || reply.action.startsWith("afk_") || reply.action.startsWith("automation_faq_") || reply.action==="automation_rules" || reply.action.startsWith("community_") || reply.action===TEST_HEARTBEAT_ACTION;
     const verifiedAdmin=Boolean(panel.adminPhone && reply.diagnosticContext?.adminIdentityHash===createHash("sha256").update(panel.adminPhone).digest("hex"));
     if ((autoGated&&!panel.autoReply) || (panel.maintenance&&!verifiedAdmin) || (reply.action==="automation_welcome"&&!panel.welcome)) {
       await finishReply(reply,"blocked",{errorName:"PanelDisabled",errorMessage:"Recurso desativado",context:reply.diagnosticContext??{}});
       return;
+    }
+    if(reply.action===TEST_HEARTBEAT_ACTION){
+      const matching=await db.select({id:authorizedGroupsTable.groupId}).from(authorizedGroupsTable).where(sql`lower(btrim(${authorizedGroupsTable.groupName})) = ${TEST_HEARTBEAT_GROUP}`).limit(2);
+      if(!isTestHeartbeatGroup(group.name)||matching.length!==1||matching[0]?.id!==reply.groupId||Date.now()-reply.createdAt.getTime()>120_000){
+        await finishReply(reply,"blocked",{errorName:"ExpiredTestHeartbeat",errorMessage:"Grupo de teste alterado ou aviso expirado",context:reply.diagnosticContext??{}});
+        return;
+      }
     }
     if (reply.action.startsWith("automation_")) {
       const [settings] = await db.select().from(groupAutomationsTable).where(eq(groupAutomationsTable.groupId,reply.groupId)).limit(1);
@@ -761,6 +769,59 @@ export async function processParticipantAutomation(socket: ActiveSocket,groupId:
     return context.replies;
   });
   await dispatchQueuedReplies(socket,ids);
+}
+
+let heartbeatRunning=false;
+let heartbeatTargetState="";
+function reportHeartbeatTarget(state:string){
+  if(state===heartbeatTargetState)return;
+  heartbeatTargetState=state;
+  logger.info({state},"Destino do aviso periódico de teste");
+}
+export async function runTestHeartbeat(socket:ActiveSocket,now=new Date()):Promise<void>{
+  if(heartbeatRunning)return;
+  heartbeatRunning=true;
+  try{
+    const [panelRow]=await db.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
+    const panel=readPanelConfig(panelRow?.config);
+    if(panel.maintenance||!panel.autoReply){reportHeartbeatTarget("paused");return;}
+    const candidates=await db.select().from(authorizedGroupsTable).where(sql`lower(btrim(${authorizedGroupsTable.groupName})) = ${TEST_HEARTBEAT_GROUP}`).limit(2);
+    if(candidates.length!==1||!candidates[0]?.isAuthorized||!candidates[0].groupId.endsWith("@g.us")){
+      reportHeartbeatTarget(candidates.length===0?"not_found":candidates.length>1?"ambiguous":"not_authorized");
+      return;
+    }
+    const groupId=candidates[0].groupId;
+    const [last]=await db.select({at:processedMessageEventsTable.processedAt}).from(processedMessageEventsTable).where(and(eq(processedMessageEventsTable.groupId,groupId),eq(processedMessageEventsTable.messageId,TEST_HEARTBEAT_MARKER))).limit(1);
+    if(!testHeartbeatDue(last?.at,now))return;
+    // Confirm the actual current WhatsApp name instead of trusting stale metadata.
+    const metadata=await socket.groupMetadata(groupId);
+    if(!isTestHeartbeatGroup(metadata.subject)){reportHeartbeatTarget("name_changed");return;}
+    reportHeartbeatTarget("ready");
+    const ids=await db.transaction(async tx=>{
+      const context:ProcessingContext={tx,replies:[]};
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${groupId},0))`);
+      const matches=await tx.select().from(authorizedGroupsTable).where(sql`lower(btrim(${authorizedGroupsTable.groupName})) = ${TEST_HEARTBEAT_GROUP}`).limit(2);
+      if(matches.length!==1||matches[0]?.groupId!==groupId||!matches[0].isAuthorized)return context.replies;
+      const [settings]=await tx.select({config:botSettingsTable.panelConfig}).from(botSettingsTable).where(eq(botSettingsTable.id,"primary")).limit(1);
+      const current=readPanelConfig(settings?.config);
+      if(current.maintenance||!current.autoReply)return context.replies;
+      const [claim]=await tx.insert(processedMessageEventsTable).values({groupId,messageId:TEST_HEARTBEAT_MARKER,processedAt:now}).onConflictDoUpdate({
+        target:[processedMessageEventsTable.groupId,processedMessageEventsTable.messageId],
+        set:{processedAt:now},
+        setWhere:lte(processedMessageEventsTable.processedAt,new Date(now.getTime()-TEST_HEARTBEAT_INTERVAL_MS)),
+      }).returning({messageId:processedMessageEventsTable.messageId});
+      if(!claim)return context.replies;
+      await enqueueGroupReply(context,{socket,groupId,senderJid:null,senderName:null,text:null,messageId:"auto-test-heartbeat:"+now.getTime()},TEST_HEARTBEAT_TEXT,{
+        action:TEST_HEARTBEAT_ACTION,commandName:"auto_test_heartbeat",acceptedStatus:"automation_sent",failureStatus:"automation_send_failed",
+      });
+      return context.replies;
+    });
+    await dispatchQueuedReplies(socket,ids);
+    if(ids.length){
+      const [reply]=await db.select({status:replyOutboxTable.status}).from(replyOutboxTable).where(eq(replyOutboxTable.id,ids[0]!)).limit(1);
+      logger.info({status:reply?.status??"unknown"},"Aviso periódico de teste processado");
+    }
+  }finally{heartbeatRunning=false;}
 }
 
 let dailyRunning=false;

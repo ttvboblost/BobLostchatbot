@@ -7,7 +7,7 @@ import { normalizeMessageContent } from "@whiskeysockets/baileys/lib/Utils/messa
 import { eq } from "drizzle-orm";
 import { authorizedGroupsTable, botSettingsTable, db } from "@workspace/db";
 import { logger } from "../lib/logger.js";
-import { processIncomingCommand, cancelCommunityConversation, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations } from "../commands/service.js";
+import { processIncomingCommand, cancelCommunityConversation, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations, runTestHeartbeat } from "../commands/service.js";
 import { measureWhatsAppPing } from "./ping.js";
 import { shouldIgnoreWhatsAppJid } from "./traffic-filter.js";
 import { moderateInvite } from "../panel/moderation.js";
@@ -366,6 +366,7 @@ const resilientSocket: ActiveSocket = {
 const replyRetryTimer = setInterval(() => {
   if (whatsappInstanceLock.isHeld() && getConnectedSocketSnapshot()) {
     void retryPendingReplies(resilientSocket).catch(() => logger.warn("Falha ao verificar fila de respostas"));
+    void runTestHeartbeat(resilientSocket).catch(() => logger.warn("Falha ao verificar aviso periódico de teste"));
     void runScheduledAutomations(resilientSocket).catch(() => logger.warn("Falha ao verificar automações programadas"));
   }
 }, 10_000);
