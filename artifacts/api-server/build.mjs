@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { build as esbuild } from "esbuild";
 import esbuildPluginPino from "esbuild-plugin-pino";
 import { rm, stat } from "node:fs/promises";
+import { patchInstalledBaileys } from "./patch-baileys-retry.mjs";
 
 // Plugins (e.g. 'esbuild-plugin-pino') may use `require` to resolve dependencies.
 globalThis.require = createRequire(import.meta.url);
@@ -11,6 +12,7 @@ globalThis.require = createRequire(import.meta.url);
 const artifactDir = path.dirname(fileURLToPath(import.meta.url));
 
 async function buildAll() {
+  await patchInstalledBaileys();
   const distDir = path.resolve(artifactDir, "dist");
   const entryFile = path.join(distDir, "index.mjs");
 

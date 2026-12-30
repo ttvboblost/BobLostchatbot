@@ -9,6 +9,7 @@ import { authorizedGroupsTable, botSettingsTable, db } from "@workspace/db";
 import { logger } from "../lib/logger.js";
 import { processIncomingCommand, cancelCommunityConversation, retryPendingReplies, recordReplyAcknowledgment, processParticipantAutomation, runScheduledAutomations } from "../commands/service.js";
 import { measureWhatsAppPing } from "./ping.js";
+import { shouldIgnoreWhatsAppJid } from "./traffic-filter.js";
 import { moderateInvite } from "../panel/moderation.js";
 import { observeGroup } from "../groups/service.js";
 import { publishEvent } from "../websocket/hub.js";
@@ -629,6 +630,7 @@ async function openWhatsAppConnection(): Promise<void> {
       auth: state,
       logger: logger.child({ component: "baileys" }, { level: "error" }) as never,
       printQRInTerminal: false,
+      shouldIgnoreJid: shouldIgnoreWhatsAppJid,
       browser: ["BobLost WhatsApp Bot", "Chrome", "1.0.0"],
       connectTimeoutMs: 30_000,
       keepAliveIntervalMs: 10_000,
