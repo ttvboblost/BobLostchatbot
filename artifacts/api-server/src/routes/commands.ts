@@ -1,10 +1,13 @@
 import { Router, type IRouter, type Response } from "express";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, notInArray } from "drizzle-orm";
 import { z } from "zod/v4";
 import { commandsTable, db } from "@workspace/db";
 import { recordAdminAudit } from "../lib/admin-audit.js";
 
 const router: IRouter = Router();
+const NATIVE_STATUS_ID = "00000000-0000-4000-8000-000000000002";
+const NATIVE_PING_ID = "00000000-0000-4000-8000-000000000003";
+const RESERVED_NAMES = ["afk", "status", "ping"];
 const NATIVE_AFK_ID = "00000000-0000-4000-8000-000000000001";
 const NATIVE_AFK_DESCRIPTION =
   "Comando nativo: ativa o AFK neste grupo e avisa quando alguém mencionar você.";
@@ -19,8 +22,8 @@ const commandNameSchema = z
     z
       .string()
       .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/)
-      .refine((value) => value !== "afk", {
-        message: "!afk é um comando reservado do sistema.",
+      .refine((value) => !RESERVED_NAMES.includes(value), {
+        message: "Comando reservado do sistema.",
       }),
   );
 
@@ -51,7 +54,7 @@ router.get("/commands", async (_req, res): Promise<void> => {
   const savedCommands = await db
     .select()
     .from(commandsTable)
-    .where(ne(commandsTable.name, "afk"))
+    .where(notInArray(commandsTable.name, RESERVED_NAMES))
     .orderBy(commandsTable.name);
   const now = new Date().toISOString();
   const commands = [
@@ -66,6 +69,8 @@ router.get("/commands", async (_req, res): Promise<void> => {
       updatedAt: now,
       isNative: true,
     },
+    { id: NATIVE_STATUS_ID, name: "status", description: "Estado real da conexão", responseContent: "Mostra o estado e o tempo conectado.", isActive: true, createdAt: now, updatedAt: now, isNative: true },
+    { id: NATIVE_PING_ID, name: "ping", description: "Latência real e saúde da conexão", responseContent: "Mede a resposta do WhatsApp e o tempo de preparo a cada execução.", isActive: true, createdAt: now, updatedAt: now, isNative: true },
   ].sort((left, right) => left.name.localeCompare(right.name));
   res.json({ success: true, data: commands });
 });
@@ -117,8 +122,9 @@ router.patch("/commands/:id", async (req, res): Promise<void> => {
     return;
   }
 
+  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID, NATIVE_PING_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
   const [current] = await db
-    .select({ name: commandsTable.name })
+    .select({ name: commandsTable.name, responseContent: commandsTable.responseContent })
     .from(commandsTable)
     .where(eq(commandsTable.id, params.data.id))
     .limit(1);
@@ -129,7 +135,7 @@ router.patch("/commands/:id", async (req, res): Promise<void> => {
     });
     return;
   }
-  if (current.name === "afk") {
+  if (RESERVED_NAMES.includes(current.name)) {
     sendNativeCommandError(res);
     return;
   }
@@ -142,7 +148,7 @@ router.patch("/commands/:id", async (req, res): Promise<void> => {
       .where(
         and(
           eq(commandsTable.id, params.data.id),
-          ne(commandsTable.name, "afk"),
+          notInArray(commandsTable.name, RESERVED_NAMES),
         ),
       )
       .returning();
@@ -199,8 +205,9 @@ router.delete("/commands/:id", async (req, res): Promise<void> => {
     return;
   }
 
+  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID, NATIVE_PING_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
   const [current] = await db
-    .select({ name: commandsTable.name })
+    .select({ name: commandsTable.name, responseContent: commandsTable.responseContent })
     .from(commandsTable)
     .where(eq(commandsTable.id, params.data.id))
     .limit(1);
@@ -211,7 +218,7 @@ router.delete("/commands/:id", async (req, res): Promise<void> => {
     });
     return;
   }
-  if (current.name === "afk") {
+  if (RESERVED_NAMES.includes(current.name)) {
     sendNativeCommandError(res);
     return;
   }
@@ -221,7 +228,7 @@ router.delete("/commands/:id", async (req, res): Promise<void> => {
     .where(
       and(
         eq(commandsTable.id, params.data.id),
-        ne(commandsTable.name, "afk"),
+        notInArray(commandsTable.name, RESERVED_NAMES),
       ),
     )
     .returning({ id: commandsTable.id });
@@ -255,8 +262,9 @@ async function setCommandActive(
     return;
   }
 
+  if ([NATIVE_AFK_ID, NATIVE_STATUS_ID, NATIVE_PING_ID].includes(params.data.id)) { sendNativeCommandError(res); return; }
   const [current] = await db
-    .select({ name: commandsTable.name })
+    .select({ name: commandsTable.name, responseContent: commandsTable.responseContent })
     .from(commandsTable)
     .where(eq(commandsTable.id, params.data.id))
     .limit(1);
@@ -267,8 +275,13 @@ async function setCommandActive(
     });
     return;
   }
-  if (current.name === "afk") {
+  if (RESERVED_NAMES.includes(current.name)) {
     sendNativeCommandError(res);
+    return;
+  }
+
+  if (isActive && !current.responseContent.trim()) {
+    res.status(409).json({ success: false, error: { code: "EMPTY_RESPONSE", message: "Configure uma resposta antes de ativar." } });
     return;
   }
 
@@ -278,7 +291,7 @@ async function setCommandActive(
     .where(
       and(
         eq(commandsTable.id, params.data.id),
-        ne(commandsTable.name, "afk"),
+        notInArray(commandsTable.name, RESERVED_NAMES),
       ),
     )
     .returning();
@@ -303,7 +316,7 @@ function sendNativeCommandError(res: Response): void {
     success: false,
     error: {
       code: "NATIVE_COMMAND",
-      message: "!afk é nativo e não pode ser alterado pelo painel.",
+      message: "Comando nativo não pode ser alterado pelo painel.",
     },
   });
 }

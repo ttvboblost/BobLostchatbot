@@ -1,9 +1,10 @@
 import { createServer } from "node:http";
 import app from "./app.js";
 import { logger } from "./lib/logger.js";
-import { attachWebSocketServer } from "./websocket/hub.js";
+import { attachWebSocketServer, closeWebSocketServer } from "./websocket/hub.js";
 import { startWhatsAppBot, stopWhatsAppForShutdown } from "./whatsapp/bot.js";
 import { upsertBotSettings } from "./commands/service.js";
+import { migrateDatabase } from "./lib/migrations.js";
 import { pool } from "@workspace/db";
 
 if (!process.env["DATABASE_URL"]) {
@@ -29,11 +30,12 @@ const server = createServer(app);
 attachWebSocketServer(server);
 
 await pool.query("SELECT 1");
+await migrateDatabase();
 await upsertBotSettings();
 
 server.listen(port, () => {
   logger.info({ port }, "Servidor BobLost iniciado");
-  void startWhatsAppBot().catch((error: unknown) => {
+  void startWhatsAppBot(false).catch((error: unknown) => {
     logger.error({ err: error }, "Falha ao iniciar o bot WhatsApp");
   });
 });
@@ -43,6 +45,7 @@ async function shutdown(signal: string): Promise<void> {
   if (isShuttingDown) return;
   isShuttingDown = true;
   logger.info({ signal }, "Encerrando servidor");
+  closeWebSocketServer();
   await stopWhatsAppForShutdown();
   server.close(() => {
     void pool.end();

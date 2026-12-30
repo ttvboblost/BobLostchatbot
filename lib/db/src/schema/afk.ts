@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   index,
   pgTable,
@@ -12,6 +13,7 @@ export const afkStatusesTable = pgTable(
     groupId: text("group_id").notNull(),
     userJid: text("user_jid").notNull(),
     reason: text("reason").notNull(),
+    aliases: text("aliases").array().notNull().default(sql`'{}'::text[]`),
     activatedAt: timestamp("activated_at", { withTimezone: true })
       .notNull()
       .defaultNow(),

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { WebSocket } from "ws";
+import { attachWebSocketServer, closeWebSocketServer } from "../websocket/hub.js";
 import { after, test } from "node:test";
 
 const adminToken = process.env["ADMIN_TOKEN"] ?? "";
@@ -30,6 +32,7 @@ test(
     let primaryError: unknown;
 
     server = createServer(app);
+    attachWebSocketServer(server);
     await new Promise<void>((resolve, reject) => {
       server?.once("error", reject);
       server?.listen(0, "127.0.0.1", resolve);
@@ -68,6 +71,24 @@ test(
       };
       assert.equal(sessionBody.data.authenticated, true);
       assert.ok(sessionBody.data.expiresAt);
+
+      const wsUrl = `ws://127.0.0.1:${address.port}/api/ws`;
+      const ws = new WebSocket(wsUrl, { headers: { cookie: cookie ?? "", origin: `http://127.0.0.1:${address.port}` } });
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("WebSocket authentication timeout")), 5000);
+        ws.once("message", raw => {
+          clearTimeout(timeout);
+          try { assert.equal(JSON.parse(raw.toString()).event, "authenticated"); resolve(); } catch (err) { reject(err); }
+        });
+        ws.once("error", error => { clearTimeout(timeout); reject(error); });
+      });
+      ws.close();
+      const crossOrigin = new WebSocket(wsUrl, { headers: { cookie: cookie ?? "", origin: "https://untrusted.invalid" } });
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Unexpected cross-origin WebSocket timeout")), 5000);
+        crossOrigin.once("error", () => { clearTimeout(timeout); resolve(); });
+        crossOrigin.once("open", () => { clearTimeout(timeout); crossOrigin.close(); reject(new Error("Cross-origin WebSocket should be blocked")); });
+      });
 
       const create = await fetch(`${apiBase}/admin/commands`, {
         method: "POST",
@@ -177,6 +198,8 @@ test(
         headers: { cookie: cookie ?? "" },
       });
       assert.equal(logout.status, 200);
+      const replay = await fetch(`${apiBase}/admin/session`, { headers: { cookie: cookie ?? "" } });
+      assert.equal(replay.status, 401, "logged-out cookie must be revoked");
       const clearedCookie = logout.headers.get("set-cookie")?.split(";")[0];
       assert.ok(clearedCookie?.startsWith("boblost_admin_session="));
       const afterLogout = await fetch(`${apiBase}/admin/commands`, {
@@ -210,5 +233,6 @@ test(
 );
 
 after(async () => {
+  closeWebSocketServer();
   await closeDatabase?.();
 });

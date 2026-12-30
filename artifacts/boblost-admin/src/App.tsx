@@ -1,5 +1,5 @@
-import { useState, useMemo, type FormEvent, type ReactNode } from 'react';
-import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState, useMemo, useCallback, useRef, type FormEvent, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider, useQueryClient, useQuery } from '@tanstack/react-query';
 import { Link, Route, Switch, useLocation, Router as WouterRouter } from 'wouter';
 import {
   Activity, AlertCircle, ArrowRight, Check, ChevronRight, CircleHelp, Clock3, Command,
@@ -7,7 +7,7 @@ import {
   RotateCw, Search, Shield, ShieldCheck, Trash2, Unplug, Users, Wifi, X,
 } from 'lucide-react';
 import {
-  getGetAdminOverviewQueryKey, getGetAdminPairingQrQueryKey, getGetAdminSessionQueryKey,
+  customFetch, getGetAdminOverviewQueryKey, getGetAdminPairingQrQueryKey, getGetAdminSessionQueryKey,
   getGetPairingQrQueryKey,
   getGetWhatsAppStatusQueryKey, getListCommandLogsQueryKey,
   getListCommandsQueryKey, getListGroupsQueryKey, useActivateCommand, useAuthorizeGroup,
@@ -18,26 +18,74 @@ import {
   useListCommands, useListGroups, useLoginAdminSession, useLogoutAdminSession,
   useRestartWhatsApp, useUnlinkWhatsApp, useUpdateCommand,
 } from '@workspace/api-client-react';
+import { isOwnerApp } from './owner-access';
+import { Automations } from './Automations';
 import NotFound from '@/pages/not-found';
 import { ErrorBoundary } from '@/components/error-boundary';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
 type Notice = { message: string; error?: boolean };
 
+type InstallEvent = Event & { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> };
+let deferredInstall: InstallEvent | null = null;
+window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); deferredInstall = event as InstallEvent; });
+function InstallButton() {
+  const [install, setInstall] = useState<InstallEvent | null>(() => deferredInstall);
+  const [installed, setInstalled] = useState(() => window.matchMedia('(display-mode: standalone)').matches);
+  useEffect(() => {
+    const capture = (event: Event) => { event.preventDefault(); setInstall(event as InstallEvent); };
+    const finish = () => { deferredInstall = null; setInstall(null); setInstalled(true); };
+    window.addEventListener('beforeinstallprompt', capture);
+    window.addEventListener('appinstalled', finish);
+    return () => { window.removeEventListener('beforeinstallprompt', capture); window.removeEventListener('appinstalled', finish); };
+  }, []);
+  if (installed || !install) return null;
+  return <button className="button button-secondary" onClick={async () => { await install.prompt(); const result = await install.userChoice; deferredInstall = null; setInstall(null); if (result.outcome === 'accepted') setInstalled(true); }}>Baixar app</button>;
+}
 function AppShell() {
-  const session = useGetAdminSession();
+  const session = useGetAdminSession({ query: { queryKey: getGetAdminSessionQueryKey(), refetchInterval: isOwnerApp ? 15000 : false } });
   const [path] = useLocation();
   const [notice, setNotice] = useState<Notice | null>(null);
   const [logoutConfirm, setLogoutConfirm] = useState(false);
   const logout = useLogoutAdminSession();
-  const authenticated = Boolean(session.data?.data?.authenticated);
+  const authenticated = Boolean(session.data?.data?.authenticated && !(isOwnerApp && session.error?.status === 401));
   const authPending = session.isLoading;
-  const toast = (message: string, error = false) => {
+  useEffect(() => {
+    if (!authenticated || import.meta.env.VITE_API_BASE_URL || isOwnerApp) return;
+    let socket: WebSocket | undefined, retry: number | undefined, closed = false;
+    const connectRealtime = () => {
+      if (closed) return;
+      socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`);
+      socket.onmessage = message => {
+        try {
+          const payload = JSON.parse(message.data);
+          if (/^(qr\.|whatsapp\.|connection\.)/.test(payload.event)) {
+            void queryClient.invalidateQueries({ queryKey: getGetWhatsAppStatusQueryKey() });
+            void queryClient.invalidateQueries({ queryKey: getGetAdminPairingQrQueryKey() });
+          } else if (/^(command\.|afk\.)/.test(payload.event)) {
+            void queryClient.invalidateQueries({ queryKey: ['reply-queue'] });
+          }
+        } catch { /* polling remains available */ }
+      };
+      socket.onclose = () => { if (!closed) retry = window.setTimeout(connectRealtime, 10000); };
+    };
+    connectRealtime();
+    return () => { closed = true; if (retry !== undefined) window.clearTimeout(retry); socket?.close(); };
+  }, [authenticated]);
+  const noticeTimer = useRef<number | undefined>(undefined);
+  const toast = useCallback((message: string, error = false) => {
     setNotice({ message, error });
-    window.setTimeout(() => setNotice(null), 3200);
-  };
+    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 3200);
+  }, []);
+  useEffect(() => () => { if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current); }, []);
 
+  if (authPending && isOwnerApp) return <div className="owner-screen"><section className="owner-card"><h1>BobLost Chatbot</h1><p>Conectando ao servidor…</p></section></div>;
   if (authPending) return <div className="login-screen"><div className="login-story"><Brand /></div><div className="login-form-side"><div className="login-form"><div className="skeleton" style={{ width: 180, height: 26 }} /><div className="skeleton" style={{ width: '100%', height: 44, marginTop: 25 }} /><div className="skeleton" style={{ width: '100%', height: 44, marginTop: 12 }} /></div></div></div>;
+  if (!authenticated && isOwnerApp) {
+    const revoked = session.error?.status === 401;
+    return <div className="owner-screen"><section className="owner-card"><h1>{revoked ? 'Acesso não autorizado' : 'Servidor indisponível'}</h1><p>{revoked ? 'A autorização do aparelho não é mais válida.' : 'Confira a conexão e se o servidor está online.'}</p><button className="button button-primary" onClick={() => { if (revoked) { queryClient.clear(); window.dispatchEvent(new Event('owner-relink')); } else void session.refetch(); }}>{revoked ? 'Ativar novamente' : 'Tentar novamente'}</button></section></div>;
+  }
   if (!authenticated) return <Login onSuccess={() => { queryClient.invalidateQueries({ queryKey: getGetAdminSessionQueryKey() }); toast('Session restored. Welcome back.'); }} />;
 
   const requestLogout = () => setLogoutConfirm(true);
@@ -60,26 +108,32 @@ function AppShell() {
           <div className="side-label">Workspace</div>
           <nav className="nav-list" aria-label="Primary navigation">
             <NavItem href="/" icon={<Activity />} label="Overview" active={path === '/'} />
+            <NavItem href="/whatsapp" icon={<Wifi />} label="WhatsApp" active={path === '/whatsapp'} />
             <NavItem href="/commands" icon={<Command />} label="Commands" active={path === '/commands'} />
             <NavItem href="/groups" icon={<Users />} label="Groups" active={path === '/groups'} />
+            <NavItem href="/automations" icon={<Activity />} label="Automações" active={path === "/automations"} />
             <NavItem href="/activity" icon={<Clock3 />} label="Activity" active={path === '/activity'} />
           </nav>
           <div className="side-bottom">
             <div className="session-card">
-              <div className="session-indicator"><span className="dot" /> Admin session active</div>
-              <div className="session-caption">Protected by a browser-only HttpOnly session cookie.</div>
+              <div className="session-indicator"><span className="dot" /> {isOwnerApp ? 'Dispositivo autorizado' : 'Admin session active'}</div>
+              <div className="session-caption">{isOwnerApp ? 'Acesso privado neste aparelho.' : 'Protected by a browser-only HttpOnly session cookie.'}</div>
             </div>
-            <button className="logout" onClick={requestLogout} data-testid="button-logout"><LogOut size={15} /> Sign out <ChevronRight size={14} style={{ marginLeft: 'auto' }} /></button>
+            {!isOwnerApp && <button className="logout" onClick={requestLogout} data-testid="button-logout"><LogOut size={15} /> Sign out <ChevronRight size={14} style={{ marginLeft: 'auto' }} /></button>}
           </div>
         </aside>
         <main className="main-area">
-          <div className="topbar"><div className="crumb">BobLost <span style={{ color: '#b5b5a9', padding: '0 7px' }}>/</span> {title}</div><div className="top-actions"><span className="clock">CONTROL DESK · ADMIN</span><span className="dot" /></div></div>
+          <div className="topbar"><div className="crumb">BobLost <span style={{ color: '#b5b5a9', padding: '0 7px' }}>/</span> {title}</div><div className="top-actions">{!isOwnerApp && <InstallButton />}<span className="clock">{isOwnerApp ? 'ACESSO PRIVADO' : 'CONTROL DESK · ADMIN'}</span><span className="dot" /></div></div>
           <ErrorBoundary resetKey={path}>
             <Switch>
-              <Route path="/" component={() => <Dashboard notify={toast} />} />
-              <Route path="/commands" component={() => <Commands notify={toast} />} />
-              <Route path="/groups" component={() => <Groups notify={toast} />} />
-              <Route path="/activity" component={() => <ActivityPage notify={toast} />} />
+              {/* Render stable element types; inline component callbacks remount on every
+                  session refresh and discard input focus and local form state. */}
+              <Route path="/"><Dashboard notify={toast} /></Route>
+              <Route path="/whatsapp"><Dashboard notify={toast} connectionOnly /></Route>
+              <Route path="/commands"><Commands notify={toast} /></Route>
+              <Route path="/groups"><Groups notify={toast} /></Route>
+              <Route path="/automations"><Automations notify={toast} /></Route>
+              <Route path="/activity"><ActivityPage notify={toast} /></Route>
               <Route component={NotFound} />
             </Switch>
           </ErrorBoundary>
@@ -102,6 +156,11 @@ function Login({ onSuccess }: { onSuccess: () => void }) {
   const [token, setToken] = useState('');
   const [error, setError] = useState('');
   const login = useLoginAdminSession();
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+  useEffect(() => {
+    fetch('/api/admin/session/google/available', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(r => setGoogleEnabled(r?.enabled === true)).catch(() => {});
+    if (new URLSearchParams(window.location.search).get('login') === 'denied') setError('A conta Google não foi autorizada ou o login expirou.');
+  }, []);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     setError('');
@@ -122,9 +181,11 @@ function Login({ onSuccess }: { onSuccess: () => void }) {
     <section className="login-form-side">
       <form className="login-form" onSubmit={submit}>
         <div className="eyebrow">Welcome back</div><h1>Admin sign in</h1><p>Enter your admin credential to restore a protected session. The credential is never saved in this browser.</p>
+        {googleEnabled && <a className="button button-primary" href="/api/admin/session/google/start" style={{ width: "100%", justifyContent: "center", marginBottom: 16 }}>Entrar com Google</a>}
         <div className="field"><label htmlFor="admin-token">Admin credential</label><input id="admin-token" data-testid="input-admin-token" type="password" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="current-password" required placeholder="Enter your credential" /></div>
         {error && <div className="error-banner" role="alert">{error}</div>}
         <button className="button button-primary" data-testid="button-login" disabled={login.isPending || !token} style={{ width: '100%', padding: 13, marginTop: 3 }}><KeyRound size={15} />{login.isPending ? 'Starting secure session…' : 'Open control desk'}<ArrowRight size={15} /></button>
+        <InstallButton />
         <div className="secure-note"><LockKeyhole /><span>Session credentials are sent directly to the admin API. Only its HttpOnly cookie is retained; no token is stored locally.</span></div>
       </form>
     </section>
@@ -139,7 +200,7 @@ function PanelTitle({ title, kicker, right }: { title: string; kicker?: string; 
 }
 function StatusPill({ status }: { status?: string }) {
   const s = status || 'disconnected';
-  const text: Record<string, string> = { connected: 'Connected', connecting: 'Connecting', waiting_qr: 'Pairing needed', disconnected: 'Offline', error: 'Attention' };
+  const text: Record<string, string> = { connected: 'Conectado', connecting: 'Conectando', waiting_qr: 'Aguardando QR', disconnected: 'Desconectado', error: 'Erro na conexão' };
   return <span className={`status-pill status-${s}`} data-testid="status-whatsapp"><span className="dot" />{text[s] || s.replaceAll('_', ' ')}</span>;
 }
 function LoadingPanel({ rows = 4 }: { rows?: number }) {
@@ -161,54 +222,69 @@ function useRefreshAfterAction(notify: (message: string, error?: boolean) => voi
   };
 }
 
-function Dashboard({ notify }: { notify: (message: string, error?: boolean) => void }) {
+function Dashboard({ notify, connectionOnly = false }: { notify: (message: string, error?: boolean) => void; connectionOnly?: boolean }) {
   const qc = useQueryClient();
-  const overview = useGetAdminOverview();
-  const wa = useGetWhatsAppStatus();
+  const overview = useGetAdminOverview({ query: { queryKey: getGetAdminOverviewQueryKey(), refetchInterval: 15000 } });
+  const queue = useQuery({ queryKey: ['reply-queue'], enabled: !connectionOnly, refetchInterval: 15000, queryFn: async () => {
+    const payload = await customFetch<{ data: { pending: number; accepted: number; delivered: number; failed: number } }>('/api/admin/whatsapp/queue', { cache: 'no-store' });
+    return payload.data;
+  } });
+  const wa = useGetWhatsAppStatus({ query: { queryKey: getGetWhatsAppStatusQueryKey(), refetchInterval: 5000 } });
   const publicStatus = useGetPublicStatus();
   const health = useHealthCheck();
-  const qr = useGetAdminPairingQr({ query: { enabled: Boolean(wa.data?.data?.qrAvailable), queryKey: getGetAdminPairingQrQueryKey(), refetchInterval: 15000 } });
-  const fallbackQr = useGetPairingQr({ query: { enabled: Boolean(wa.data?.data?.qrAvailable) && !qr.data?.data?.qrSvg, queryKey: getGetPairingQrQueryKey(), refetchInterval: 15000 } });
+  const qr = useGetAdminPairingQr({ query: { enabled: connectionOnly && Boolean(wa.data?.data?.qrAvailable), queryKey: getGetAdminPairingQrQueryKey(), refetchInterval: 5000 } });
+  const fallbackQr = useGetPairingQr({ query: { enabled: connectionOnly && Boolean(wa.data?.data?.qrAvailable) && !qr.data?.data?.qrSvg, queryKey: getGetPairingQrQueryKey(), refetchInterval: 5000 } });
   const connect = useConnectWhatsApp(), disconnect = useDisconnectWhatsApp(), restart = useRestartWhatsApp(), unlink = useUnlinkWhatsApp();
   const done = useRefreshAfterAction(notify);
   const [confirmUnlink, setConfirmUnlink] = useState(false);
   const status = wa.data?.data || overview.data?.data;
   const doAction = (fn: typeof connect, success: string) => fn.mutate(undefined, { onSuccess: () => done(success), onError: () => notify('Action could not be completed. Try again.', true) });
   const anyPending = connect.isPending || disconnect.isPending || restart.isPending || unlink.isPending;
-  const refreshQR = () => void qr.refetch();
+  const refreshQR = () => { doAction(restart, 'Solicitado novo QR ou reconexão com a sessão salva.'); };
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const checkStatus = () => { void wa.refetch(); void qr.refetch(); };
+
   if (overview.isLoading || wa.isLoading) return <><Heading eyebrow="Operations" title="Control room" description="Your community bot at a glance." /><LoadingPanel rows={5} /></>;
   if (overview.isError || wa.isError || !overview.data) return <><Heading eyebrow="Operations" title="Control room" description="Your community bot at a glance." /><ErrorPanel retry={() => { void overview.refetch(); void wa.refetch(); }} /></>;
   const stats = overview.data.data;
   const qrData = qr.data?.data?.qrSvg ? qr.data.data : fallbackQr.data?.data;
   return <>
-    <Heading eyebrow="Operations / Overview" title="Control room" description="A clear read on the bot, before the next message arrives." />
-    <div className="overview-grid animate-in">
-      <section className="panel connection-card">
+    <Heading eyebrow={connectionOnly ? "Conexão" : "Visão geral"} title={connectionOnly ? "WhatsApp" : "Dashboard"} description={connectionOnly ? "Gerencie a conexão e o pareamento." : "Estatísticas reais do bot."} />
+    <div className="animate-in">
+      {connectionOnly && <section className="panel connection-card">
         <div className="connection-top"><div className="connection-title">WhatsApp connection</div><StatusPill status={status?.status} /></div>
         <div className="connection-state">{status?.connected ? 'All systems talking.' : status?.status === 'waiting_qr' ? 'Ready to pair.' : status?.status === 'error' ? 'Connection needs care.' : 'Standing by.'}</div>
         <div className="connection-caption">{status?.lastError || (status?.connected ? 'The bot is connected and listening for authorized commands.' : 'Your command desk is ready. Connect WhatsApp to bring the bot online.')}</div>
         <div className="connection-actions">
-          {!status?.connected ? <button className="button button-primary" disabled={anyPending} onClick={() => doAction(connect, 'WhatsApp connection started.')} data-testid="button-connect"><Wifi />{connect.isPending ? 'Starting…' : 'Connect'}</button> :
-            <button className="button button-secondary" disabled={anyPending} onClick={() => doAction(disconnect, 'Disconnected. Saved WhatsApp session retained.')} data-testid="button-disconnect"><Unplug />Disconnect</button>}
-          <button className="button button-ghost" disabled={anyPending} onClick={() => doAction(restart, 'WhatsApp restart requested. Saved session retained.')} data-testid="button-restart"><RotateCw />Restart</button>
-          <button className="button button-ghost" disabled={anyPending} title="Unlink deletes the persisted WhatsApp session" onClick={() => setConfirmUnlink(true)} data-testid="button-unlink"><Trash2 />Unlink</button>
+          {!status?.connected ? <button className="button button-primary" disabled={anyPending} onClick={() => doAction(connect, 'WhatsApp connection started.')} data-testid="button-connect"><Wifi />{connect.isPending ? 'Conectando…' : 'Conectar'}</button> :
+            <button className="button button-secondary" disabled={anyPending} onClick={() => doAction(disconnect, 'Disconnected. Saved WhatsApp session retained.')} data-testid="button-disconnect"><Unplug />Desconectar</button>}
+          <button className="button button-ghost" disabled={anyPending} onClick={() => doAction(restart, 'WhatsApp restart requested. Saved session retained.')} data-testid="button-restart"><RotateCw />Reiniciar</button>
+          <button className="button button-ghost" disabled={anyPending} title="Unlink deletes the persisted WhatsApp session" onClick={() => setConfirmUnlink(true)} data-testid="button-unlink"><Trash2 />Desvincular</button>
         </div>
-      </section>
-      <div className="metrics">
+      </section>}
+      {!connectionOnly && <div className="metrics">
         <Metric label="Commands" value={stats.commandCount} foot={`${stats.activeCommandCount} active`} icon={<Command />} />
         <Metric label="Authorized groups" value={stats.authorizedGroupCount} foot="Access approved" icon={<ShieldCheck />} />
         <Metric label="Recent executions" value={stats.recentCommandCount} foot="Latest activity window" icon={<Activity />} />
+        <Metric label="Respostas na fila" value={queue.data?.pending ?? '—'} foot="Aguardando envio" icon={<Clock3 />} />
+        <Metric label="Aceitas pelo envio" value={queue.data?.accepted ?? '—'} foot="Aguardando confirmação" icon={<Check />} />
+        <Metric label="Entrega confirmada" value={queue.data?.delivered ?? '—'} foot="Nas últimas 24 horas" icon={<MessageCircle />} />
+        <Metric label="Falhas definitivas" value={queue.data?.failed ?? '—'} foot="Nas últimas 24 horas" icon={<AlertCircle />} />
         <Metric label="API health" value={health.data?.data?.status || '—'} foot={health.isError ? 'Health check unavailable' : 'Service check'} icon={<CircleHelp />} small />
-      </div>
+      </div>}
     </div>
-    <div className="dashboard-lower animate-in">
-      <section className="panel">
-        <PanelTitle title="Pairing desk" kicker="QR · refreshes automatically" right={<button className="icon-button" aria-label="Refresh QR" data-testid="button-refresh-qr" onClick={refreshQR}><RefreshCw /></button>} />
+    <div className={connectionOnly ? "animate-in" : "dashboard-lower animate-in"}>
+      {connectionOnly && <section className="panel" style={{ marginTop: 16 }}>
+        <PanelTitle title="Pareamento" kicker="QR · refreshes automatically" right={<div className="row-actions"><button className="button button-secondary button-small" onClick={checkStatus}>Status</button><button className="button button-secondary button-small" aria-label="Gerar novo QR" disabled={anyPending || status?.connected} data-testid="button-refresh-qr" onClick={refreshQR}><RefreshCw />Refresh QR</button></div>} />
         <div className="panel-body">
           <div className="qr-frame" data-testid="qr-pairing">
             {status?.connected ? <div className="qr-placeholder"><Check /><strong style={{ display: 'block', color: '#3c484a' }}>Already paired</strong>Your WhatsApp session is active.</div>
                 : qr.isLoading || fallbackQr.isLoading ? <div className="qr-placeholder"><div className="skeleton" style={{ width: 180, height: 180 }} /></div>
-                : qrData?.qrSvg && !qrData.expired ? <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrData.qrSvg)}`} alt="WhatsApp pairing QR code" />
+                : !anyPending && status?.status === "waiting_qr" && qrData?.qrSvg && !qrData.expired && Boolean(qrData.expiresAt && new Date(qrData.expiresAt).getTime() > now) ? <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrData.qrSvg)}`} alt="WhatsApp pairing QR code" />
                   : <div className="qr-placeholder"><MessageCircle /><strong style={{ display: 'block', color: '#3c484a' }}>{qrData?.expired ? 'Pairing code expired' : 'No active QR code'}</strong>{qrData?.expired ? 'Refresh to request a fresh code.' : 'Start a connection to request the pairing code.'}</div>}
           </div>
           <div className="qr-meta"><span>{qrData?.timestamp ? `Updated ${formatDate(qrData.timestamp)}` : 'Waiting for a pairing code'}</span><span>{qrData?.expiresAt ? `Expires ${formatTime(qrData.expiresAt)}` : '—'}</span></div>
@@ -216,8 +292,8 @@ function Dashboard({ notify }: { notify: (message: string, error?: boolean) => v
           <div className="notice"><strong>Session safety</strong> Disconnect and restart retain the saved WhatsApp session. Unlink permanently deletes it and requires pairing again.</div>
           {publicStatus.isError && <div className="sub-cell">Public status check unavailable; protected status remains the source of truth.</div>}
         </div>
-      </section>
-      <section className="panel">
+      </section>}
+      {!connectionOnly && <section className="panel">
         <PanelTitle title="Command readiness" kicker="Configured for the community" />
         <div className="panel-body quick-list">
           <QuickRow label="Commands in catalog" meta="Response library" value={String(stats.commandCount)} />
@@ -225,7 +301,7 @@ function Dashboard({ notify }: { notify: (message: string, error?: boolean) => v
           <QuickRow label="Authorized groups" meta="Groups allowed to use commands" value={String(stats.authorizedGroupCount)} />
           <div className="quick-row" style={{ paddingTop: 19 }}><div><div className="quick-name">Keep the desk tidy</div><div className="quick-meta">Review commands and group permissions</div></div><Link href="/commands" className="arrow-link" data-testid="link-review-commands">Review <ArrowRight size={13} /></Link></div>
         </div>
-      </section>
+      </section>}
     </div>
     {confirmUnlink && <ConfirmModal title="Delete the WhatsApp session?" copy="Unlinking permanently deletes the persisted WhatsApp session. The bot will need a new QR pairing to connect again. Disconnect and restart do not delete it." confirmLabel="Delete session" danger busy={unlink.isPending} onCancel={() => setConfirmUnlink(false)} onConfirm={() => unlink.mutate(undefined, { onSuccess: () => { setConfirmUnlink(false); done('WhatsApp session unlinked. Pair again to reconnect.'); }, onError: () => notify('Could not unlink WhatsApp. Try again.', true) })} />}
   </>;
@@ -266,14 +342,14 @@ function Commands({ notify }: { notify: (message: string, error?: boolean) => vo
         <tbody>{commands.map((cmd) => <tr key={cmd.id} data-testid={`row-command-${cmd.id}`}>
           <td><div className="name-cell">!{cmd.name.replace(/^!/, '')}</div><div className="sub-cell">{cmd.description}</div></td>
           <td style={{ maxWidth: 300 }}><div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: '#6d7671' }}>{cmd.responseContent}</div></td>
-          <td><button className={`switch${cmd.isActive ? ' on' : ''}`} aria-label={`${cmd.isActive ? 'Deactivate' : 'Activate'} ${cmd.name}`} aria-pressed={cmd.isActive} disabled={busy} onClick={() => toggle(cmd.id, cmd.isActive)} data-testid={`toggle-command-${cmd.id}`}><span /></button></td>
+          <td><button className={`switch${cmd.isActive ? ' on' : ''}`} aria-label={`${cmd.isActive ? 'Deactivate' : 'Activate'} ${cmd.name}`} aria-pressed={cmd.isActive} disabled={busy || cmd.isNative || (!cmd.isActive && !cmd.responseContent.trim())} onClick={() => toggle(cmd.id, cmd.isActive)} data-testid={`toggle-command-${cmd.id}`}><span /></button></td>
           <td><span className="sub-cell">{formatDate(cmd.updatedAt)}</span></td>
-          <td><div className="row-actions"><button className="icon-button" aria-label={`Edit ${cmd.name}`} onClick={() => setDraft({ id: cmd.id, name: cmd.name.replace(/^!/, ''), description: cmd.description, responseContent: cmd.responseContent, isActive: cmd.isActive })} data-testid={`edit-command-${cmd.id}`}><Edit3 /></button><button className="icon-button" aria-label={`Delete ${cmd.name}`} onClick={() => setDeleting({ id: cmd.id, name: cmd.name, description: cmd.description, responseContent: cmd.responseContent, isActive: cmd.isActive })} data-testid={`delete-command-${cmd.id}`}><Trash2 /></button></div></td>
+          <td>{cmd.isNative ? <span className="sub-cell">Nativo</span> : <div className="row-actions"><button className="icon-button" aria-label={`Edit ${cmd.name}`} onClick={() => setDraft({ id: cmd.id, name: cmd.name.replace(/^!/, ''), description: cmd.description, responseContent: cmd.responseContent, isActive: cmd.isActive })} data-testid={`edit-command-${cmd.id}`}><Edit3 /></button><button className="icon-button" aria-label={`Delete ${cmd.name}`} onClick={() => setDeleting({ id: cmd.id, name: cmd.name, description: cmd.description, responseContent: cmd.responseContent, isActive: cmd.isActive })} data-testid={`delete-command-${cmd.id}`}><Trash2 /></button></div>}</td>
         </tr>)}</tbody></table>
         {commands.length === 0 && <EmptyState icon={<Command />} title={search ? 'No matching commands' : 'No commands yet'} text={search ? 'Try a different name or description.' : 'Create your first response command to start building the library.'} action={!search ? <button className="button button-primary button-small" onClick={() => setDraft(blankCommand())}><Plus />Add command</button> : undefined} />}
       </div>
     </section>}
-    {draft && <Modal title={draft.id ? 'Edit command' : 'Add command'} subtitle="A clear trigger and a useful reply make a good command." onClose={() => setDraft(null)}>
+    {draft && <Modal title={draft.id ? 'Edit command' : 'Add command'} subtitle="A clear trigger and a useful reply make a good command." dismissOnBackdrop={false} onClose={() => setDraft(null)}>
       <form onSubmit={submit}>
         <div className="field"><label htmlFor="command-name">Command name</label><input id="command-name" data-testid="input-command-name" required maxLength={32} pattern="!?[a-z0-9][a-z0-9_-]{0,31}" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder="hours" /><span className="sub-cell">People will send !{draft.name || 'command'} · lowercase letters, numbers, _ or -</span></div>
         <div className="field"><label htmlFor="command-description">Description</label><input id="command-description" data-testid="input-command-description" required maxLength={500} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} placeholder="When the community space is open" /></div>
@@ -492,8 +568,23 @@ function ActivityPage({ notify }: { notify: (message: string, error?: boolean) =
   );
 }
 
-function Modal({ title, subtitle, children, onClose }: { title: string; subtitle: string; children: ReactNode; onClose: () => void }) {
-  return <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}><section className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-head"><div><h2>{title}</h2><p>{subtitle}</p></div><button className="modal-close" onClick={onClose} aria-label="Close dialog"><X /></button></div><div className="modal-content">{children}</div></section></div>;
+function Modal({ title, subtitle, children, onClose, dismissOnBackdrop = true }: { title: string; subtitle: string; children: ReactNode; onClose: () => void; dismissOnBackdrop?: boolean }) {
+  const overlay = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = overlay.current;
+    const viewport = window.visualViewport;
+    if (!element || !viewport) return;
+    // Track the actual visible viewport without remounting or refocusing the form.
+    const sync = () => {
+      element.style.setProperty('--dialog-vh', viewport.height + 'px');
+      element.style.setProperty('--dialog-top', viewport.offsetTop + 'px');
+    };
+    sync();
+    viewport.addEventListener('resize', sync);
+    viewport.addEventListener('scroll', sync);
+    return () => { viewport.removeEventListener('resize', sync); viewport.removeEventListener('scroll', sync); };
+  }, []);
+  return <div ref={overlay} className="modal-backdrop" onMouseDown={(e) => { if (dismissOnBackdrop && e.target === e.currentTarget) onClose(); }}><section className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-head"><div><h2>{title}</h2><p>{subtitle}</p></div><button className="modal-close" onClick={onClose} aria-label="Close dialog"><X /></button></div><div className="modal-content">{children}</div></section></div>;
 }
 function ConfirmModal({ title, copy, confirmLabel = 'Confirm', danger = false, busy, onCancel, onConfirm }: { title: string; copy: string; confirmLabel?: string; danger?: boolean; busy: boolean; onCancel: () => void; onConfirm: () => void }) {
   return <Modal title={title} subtitle={danger ? 'This action needs care.' : 'Confirm this action to continue.'} onClose={onCancel}><p style={{ color: '#68736e', fontSize: 13, lineHeight: 1.7, margin: 0 }}>{copy}</p><div className="modal-actions"><button className="button button-secondary" onClick={onCancel}>Keep as is</button><button className={`button ${danger ? 'button-danger' : 'button-primary'}`} onClick={onConfirm} disabled={busy}>{busy ? 'Working…' : confirmLabel}</button></div></Modal>;
@@ -510,6 +601,6 @@ function formatTime(value?: string | null) {
 }
 
 function App() {
-  return <QueryClientProvider client={queryClient}><WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}><AppShell /></WouterRouter></QueryClientProvider>;
+  return <QueryClientProvider client={queryClient}><WouterRouter base={isOwnerApp || import.meta.env.BASE_URL.startsWith('.') ? '' : import.meta.env.BASE_URL.replace(/\/$/, '')}><AppShell /></WouterRouter></QueryClientProvider>;
 }
 export default App;

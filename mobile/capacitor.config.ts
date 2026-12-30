@@ -4,7 +4,7 @@ const config: CapacitorConfig = {
   appId: 'com.boblost.chatbot',
   appName: 'BobLost Chatbot',
   webDir: '../artifacts/boblost-admin/dist/public',
-  bundledWebRuntime: false,
+  loggingBehavior: 'none',
   server: {
     androidScheme: 'https',
   },

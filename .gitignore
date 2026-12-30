@@ -47,3 +47,21 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Private credentials, session state and database backups
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.dump
+.auth/
+auth_info_baileys/
+
+# Generated Android project, binaries and release signing keys
+/mobile/android/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12

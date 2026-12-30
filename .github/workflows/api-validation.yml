@@ -5,6 +5,9 @@ on:
     branches: [main, "fix/zenifra-npm-workspace"]
     paths:
       - "artifacts/api-server/**"
+      - "artifacts/boblost-admin/**"
+      - "Dockerfile"
+      - "compose.yaml"
       - "lib/db/**"
       - "lib/api-zod/**"
       - "package.json"
@@ -17,6 +20,9 @@ on:
     branches: [main]
     paths:
       - "artifacts/api-server/**"
+      - "artifacts/boblost-admin/**"
+      - "Dockerfile"
+      - "compose.yaml"
       - "lib/db/**"
       - "lib/api-zod/**"
       - "package.json"
@@ -28,7 +34,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   validate:
@@ -49,32 +55,17 @@ jobs:
           --health-retries 5
     env:
       DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/boblost_ci
+      ADMIN_TOKEN: ci-only-admin-token-12345678901234567890
+      SESSION_SECRET: ci-only-session-key-1234567890123456789
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          persist-credentials: true
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.1
-        with:
-          version: 10
+          persist-credentials: false
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Refresh PNPM lockfile
-        run: pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts
-      - name: Generate npm lockfile for Zenifra
-        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-      - name: Commit reproducible lockfiles
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --short -- package-lock.json pnpm-lock.yaml)" ]; then
-            git add package-lock.json pnpm-lock.yaml
-            git commit -m "Add npm lockfile for Zenifra deployment"
-            git push
-          fi
       - name: Install exactly as Zenifra does
         run: npm ci --no-audit --no-fund
       - name: Build shared TypeScript packages
@@ -86,8 +77,14 @@ jobs:
       - name: Verify production entrypoint
         run: test -s artifacts/api-server/dist/index.mjs
       - name: Prepare test database
-        run: npm run push --workspace=@workspace/db
+        run: node --import tsx --input-type=module -e 'import { migrateDatabase } from "./artifacts/api-server/src/lib/migrations.ts"; import { pool } from "@workspace/db"; await migrateDatabase(); await migrateDatabase(); await pool.end();'
       - name: Run backend tests
         env:
           RUN_DB_INTEGRATION_TESTS: "true"
         run: npm run test --workspace=@workspace/api-server
+      - name: Install pinned PNPM for dashboard
+        run: npm install -g pnpm@10.32.1
+      - name: Install dashboard dependencies
+        run: pnpm --filter @workspace/boblost-admin... install --frozen-lockfile
+      - name: Typecheck and build dashboard
+        run: pnpm exec tsc --build lib/api-client-react && pnpm --filter @workspace/boblost-admin typecheck && pnpm --filter @workspace/boblost-admin build
