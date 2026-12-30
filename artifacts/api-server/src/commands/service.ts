@@ -13,7 +13,7 @@ import {
 } from "@workspace/db";
 import { greetingFor, extractStreamLinks, conversationReply } from "../automations/community.js";
 import { QuietConversation } from "../automations/quiet-conversation.js";
-import { TEST_HEARTBEAT_GROUP,TEST_HEARTBEAT_INTERVAL_MS,TEST_HEARTBEAT_ACTION,TEST_HEARTBEAT_MARKER,TEST_HEARTBEAT_TEXT,isTestHeartbeatGroup,testHeartbeatDue } from "../automations/test-heartbeat.js";
+import { TEST_HEARTBEAT_GROUP,TEST_HEARTBEAT_INTERVAL_MS,TEST_HEARTBEAT_ACTION,TEST_HEARTBEAT_MARKER,TEST_HEARTBEAT_TEXT,isTestHeartbeatGroup,testHeartbeatDue,buildHeartbeatDiagnostic,type GroupDiagnostics } from "../automations/test-heartbeat.js";
 import { registerStreams } from "../automations/stream-registration.js";
 import { buildPingResponse } from "../whatsapp/ping.js";
 import { whatsappState, type ActiveSocket } from "../whatsapp/state.js";
@@ -238,6 +238,22 @@ function eventForReply(reply: QueuedReply, sent: boolean): void {
     status: sent ? reply.acceptedStatus : reply.failureStatus });
 }
 
+async function getGroupHeartbeatDiagnostics(groupId:string,excludeId:string):Promise<GroupDiagnostics>{
+  const cutoff=new Date(Date.now()-24*60*60_000);
+  const [stats,afk]=await Promise.all([
+    db.select({
+      sent:sql<number>`count(*) filter (where ${replyOutboxTable.status} in ('accepted','delivered') and ${replyOutboxTable.createdAt} >= ${cutoff.toISOString()}::timestamptz)::int`,
+      delivered:sql<number>`count(*) filter (where ${replyOutboxTable.status} = 'delivered' and ${replyOutboxTable.createdAt} >= ${cutoff.toISOString()}::timestamptz)::int`,
+      commands:sql<number>`count(*) filter (where ${replyOutboxTable.status} in ('accepted','delivered') and (${replyOutboxTable.action} like 'command_%' or ${replyOutboxTable.action} = 'afk_activated') and ${replyOutboxTable.createdAt} >= ${cutoff.toISOString()}::timestamptz)::int`,
+      pending:sql<number>`count(*) filter (where ${replyOutboxTable.status} = 'pending')::int`,
+      failed:sql<number>`count(*) filter (where ${replyOutboxTable.status} = 'failed' and ${replyOutboxTable.createdAt} >= ${cutoff.toISOString()}::timestamptz)::int`,
+    }).from(replyOutboxTable).where(and(eq(replyOutboxTable.groupId,groupId),ne(replyOutboxTable.id,excludeId),ne(replyOutboxTable.action,TEST_HEARTBEAT_ACTION))),
+    db.select({afk:sql<number>`count(*)::int`}).from(afkStatusesTable).where(eq(afkStatusesTable.groupId,groupId)),
+  ]);
+  if(!stats[0]||!afk[0])throw new Error("Diagnostic unavailable");
+  return {...stats[0],afk:afk[0].afk};
+}
+
 async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<void> {
   if (pendingSends.has(input.id)) return;
   pendingSends.add(input.id);
@@ -285,7 +301,17 @@ async function attemptReply(socket: ActiveSocket, input: QueuedReply): Promise<v
     }
     try {
       const receivedAt=typeof reply.diagnosticContext?.pingReceivedAt==="number"?reply.diagnosticContext.pingReceivedAt:reply.createdAt.getTime();
-      const text=reply.action==="command_ping"?await buildPingResponse(socket,receivedAt):reply.text;
+      let text=reply.text;
+      if(reply.action==="command_ping")text=await buildPingResponse(socket,receivedAt);
+      if(reply.action===TEST_HEARTBEAT_ACTION){
+        // Check the actual name also during retries, not only during scheduling.
+        const metadata=await socket.groupMetadata(reply.groupId);
+        if(!isTestHeartbeatGroup(metadata.subject)){
+          await finishReply(reply,"blocked",{errorName:"RenamedTestHeartbeatGroup",errorMessage:"Nome do grupo alterado",context:reply.diagnosticContext??{}});
+          return;
+        }
+        text=await buildHeartbeatDiagnostic(socket,whatsappState.connectedAt,()=>getGroupHeartbeatDiagnostics(reply.groupId,reply.id));
+      }
       const result = await socket.sendMessage(reply.groupId,
         { text, ...(reply.mentions.length ? { mentions: reply.mentions } : {}) },
         { messageId: reply.id });
